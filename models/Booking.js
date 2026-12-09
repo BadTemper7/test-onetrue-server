@@ -95,6 +95,8 @@ const paymentTransactionSchema = new mongoose_1.default.Schema({
     archivedAt: { type: Date, default: Date.now },
 }, { _id: true });
 const bookingSchema = new mongoose_1.default.Schema({
+    // Assigned by admin at approval, never from the client request.
+    yard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true },
     client: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "User", default: null, index: true },
     recordSource: { type: String, enum: ["client_booking", "admin_manual", "legacy_migration"], default: "client_booking", index: true },
     legacyRegistrationNumber: { type: String, default: "", trim: true, index: true },

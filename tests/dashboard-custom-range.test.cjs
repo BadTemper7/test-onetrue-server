@@ -117,19 +117,23 @@ const records = {
   legacy: [],
   blocks: [{ _id: "block-1", status: "active", containerSize: 20, teuSlots: 100, occupiedSlots: 3 }],
 };
-let capturedReleaseQuery;
+let capturedReleaseQuery, capturedBlockQuery;
+const matchYard = (rows,filter) => filter?.yard ? rows.filter(row => row.yard === String(filter.yard)) : rows;
+const scopeUtils = require("../services/yardScope.js");
+mockDependency("../services/yardScope.js", {...scopeUtils, yardScope: raw => scopeUtils.yardScope(raw, class { constructor(id){this.id=id} toString(){return this.id} })});
+mockDefault("../models/YardArea.js", {distinct:async (field,scope) => [`area-${String(scope.yard)}`]});
 mockDefault("../models/Booking.js", {
-  find: (filter) => queryChain(filter?.status?.$in ? records.bookings.filter((row) => filter.status.$in.includes(row.status)) : records.bookings),
+  find: (filter) => queryChain(matchYard(filter?.status?.$in ? records.bookings.filter((row) => filter.status.$in.includes(row.status)) : records.bookings,filter)),
   countDocuments: async () => 0,
 });
 mockDefault("../models/ReleaseReport.js", {
-  find: (filter) => { capturedReleaseQuery = filter; return queryChain(records.releases); },
+  find: (filter) => { capturedReleaseQuery = filter; return queryChain(matchYard(records.releases,filter)); },
 });
 mockDefault("../models/YardBlock.js", {
-  find: () => queryChain(records.blocks),
+  find: (filter) => { capturedBlockQuery=filter; return queryChain(filter?.area?.$in ? records.blocks.filter(row=>filter.area.$in.includes(row.area)) : records.blocks); },
 });
 mockDefault("../models/InventoryContainer.js", {
-  find: (filter) => queryChain(filter?.status ? records.legacy.filter((row) => row.status !== "released") : records.legacy),
+  find: (filter) => queryChain(matchYard(filter?.status ? records.legacy.filter((row) => row.status !== "released") : records.legacy,filter)),
 });
 mockDefault("../models/User.js", {
   find: () => queryChain([]), countDocuments: async () => 0,
@@ -198,4 +202,26 @@ test("dashboard API returns occupancy math from backend, not from table pages or
   } finally {
     Object.assign(records, saved);
   }
+});
+
+test("yard dashboard scopes booking, revenue and capacity to the chosen physical site", async () => {
+ const saved = {...records};
+ const a="507f1f77bcf86cd799439012", b="507f1f77bcf86cd799439013";
+ const date=new Date("2026-11-01T04:00:00.000Z");
+ try {
+  records.bookings=[{yard:a,containerSize:20,gateInApprovedAt:date},{yard:b,containerSize:40,gateInApprovedAt:date}];
+  records.releases=[{yard:a,releasedAt:date,totalPaidAmount:100},{yard:b,releasedAt:date,totalPaidAmount:900}];
+  records.blocks=[{area:`area-${a}`,status:"active",containerSize:20,teuSlots:10,occupiedSlots:1},{area:`area-${b}`,status:"active",containerSize:20,teuSlots:90,occupiedSlots:9}];
+  const query={period:"custom",startDate:"2026-11-01",endDate:"2026-11-01"};
+  const selected=fakeRes(); await getOperationsDashboard({query:{...query,yardId:a}},selected);
+  assert.equal(selected.data.metrics.revenue,100);
+  assert.equal(selected.data.metrics.containersReceived,1);
+  assert.equal(selected.data.metrics.totalYardCapacity,10);
+  assert.equal(String(capturedReleaseQuery.yard),a);
+  assert.deepEqual(capturedBlockQuery.area.$in,[`area-${a}`]);
+  const all=fakeRes(); await getOperationsDashboard({query:{...query,yardId:"all"}},all);
+  assert.equal(all.data.metrics.revenue,1000);
+  assert.equal(all.data.metrics.containersReceived,2);
+  assert.equal(all.data.metrics.totalYardCapacity,100);
+ } finally {Object.assign(records,saved)}
 });

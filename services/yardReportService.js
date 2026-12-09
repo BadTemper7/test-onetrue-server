@@ -1,6 +1,7 @@
 "use strict";
 
 const mongoose = require("mongoose");
+const { parseYardId, yardScope } = require("./yardScope.js");
 const Booking = require("../models/Booking.js").default;
 const ReleaseReport = require("../models/ReleaseReport.js").default;
 const User = require("../models/User.js").default;
@@ -29,6 +30,7 @@ const toManilaUtc = (day, endOfDay = false) => {
 // The exact same criteria are used for overview totals, paginated results and CSV exports.
 const parseReportFilters = (raw = {}) => {
   const filters = {
+    yardId: parseYardId(raw.yardId),
     startDate: String(raw.startDate || "").trim(),
     endDate: String(raw.endDate || "").trim(),
     clientId: String(raw.clientId || "").trim(),
@@ -54,8 +56,9 @@ const parseReportFilters = (raw = {}) => {
 };
 
 const buildReportQueries = (filters) => {
-  const bookingQuery = { status: { $in: ACTIVE_YARD_STATUSES } };
-  const releaseQuery = {};
+  const scope = yardScope(filters.yardId, mongoose.Types.ObjectId);
+  const bookingQuery = { ...scope, status: { $in: ACTIVE_YARD_STATUSES } };
+  const releaseQuery = { ...scope };
   if (filters.clientId) {
     const clientId = new mongoose.Types.ObjectId(filters.clientId);
     bookingQuery.client = clientId;

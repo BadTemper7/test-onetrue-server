@@ -1,4 +1,5 @@
 "use strict";
+const { assertSameYard, resolveNewYard, yardIdOf } = require("../services/yardScope.js");
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
@@ -426,6 +427,8 @@ const createLegacyInventoryContainer = async (req, res) => {
     }
     let location;
     try {
+        const selectedYard = await resolveNewYard(yardIdOf(area.yard));
+        assertSameYard(selectedYard._id, area.yard);
         location = await validateSelectedYardLocation({ area, blockId, bay, row, tier, containerSize: Number(containerSize) });
     }
     catch (error) {
@@ -510,6 +513,7 @@ const createLegacyInventoryContainer = async (req, res) => {
         archivedAt: migrationDate,
     }] : [];
     const booking = await Booking_js_1.default.create({
+        yard: area.yard,
         client: client?._id || null,
         recordSource: "legacy_migration",
         legacyRegistrationNumber,
@@ -837,6 +841,7 @@ const assignInventoryContainer = async (req, res) => {
     if (!area) {
         return res.status(404).json({ success: false, message: "Yard area not found." });
     }
+    assertSameYard(container.yard, area.yard);
     if (!block || String(block.area) !== String(area._id)) {
         return res.status(404).json({ success: false, message: "Selected block does not belong to this area." });
     }

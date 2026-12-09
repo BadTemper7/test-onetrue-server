@@ -913,6 +913,7 @@ const addHistory = (booking, { status = booking.status, billingStatus = booking.
 const populateBooking = (query) => {
     return query
         .populate("client", "name email companyName phoneNumber")
+        .populate("yard", "name code address")
         .populate("assignedArea", "name code isCongestionArea")
         .populate("assignedBlock", "name code teuSlots occupiedSlots bayCount rowCount tierCount containerSize")
         .populate("approvedBy", "name")
@@ -961,6 +962,7 @@ const safeBooking = (booking) => {
     const totalPaidAmount = roundMoney(gateInPaymentTotal + gateOutPaymentTotal);
     return {
         id: String(doc._id),
+        yardId: yardIdOf(doc.yard), yardName: doc.yard?.name || "", yardCode: doc.yard?.code || "",
         client: client?._id ? String(client._id) : doc.client ? String(doc.client) : "",
         recordSource: doc.recordSource || "client_booking",
         legacyRegistrationNumber: doc.legacyRegistrationNumber || "",
@@ -1245,12 +1247,12 @@ const recalculateBlockOccupancy = async (blockId) => {
         occupiedSlots: Math.round(occupied * 100) / 100,
     });
 };
-const getYardSpaceAvailability = async (containerSize, { areaType = "regular", excludeBookingId = null } = {}) => {
+const getYardSpaceAvailability = async (containerSize, { areaType = "regular", excludeBookingId = null, yard = null } = {}) => {
     const blocks = await YardBlock_js_1.default.find({ status: "active" })
         .select("containerSize teuSlots status area")
-        .populate("area", "name code status isCongestionArea");
+        .populate("area", "name code status isCongestionArea yard");
     const eligibleBlocks = blocks.filter((block) => {
-        if (!block.area || block.area.status !== "active") return false;
+        if (!block.area || block.area.status !== "active" || !yardIdOf(yard) || yardIdOf(block.area.yard) !== yardIdOf(yard)) return false;
         const isCongestionArea = Boolean(block.area.isCongestionArea);
         if (areaType === "congestion") return isCongestionArea;
         if (areaType === "all") return true;
@@ -1281,10 +1283,12 @@ const getYardSpaceAvailability = async (containerSize, { areaType = "regular", e
         blockCount: eligibleBlocks.length,
     };
 };
-const resolveCongestionSurchargeOption = async (booking, { requireCongestionSpace = true } = {}) => {
+const resolveCongestionSurchargeOption = async (booking, { requireCongestionSpace = true, yard = booking.yard } = {}) => {
+    if (!yardIdOf(yard)) return { available: false, reason: "Select the destination yard first." };
     const regularYard = await getYardSpaceAvailability(booking.containerSize, {
         areaType: "regular",
         excludeBookingId: booking._id,
+        yard,
     });
     if (regularYard.hasAvailableSpace) {
         return { available: false, reason: "Regular yard space is still available.", regularYard };
@@ -1292,6 +1296,7 @@ const resolveCongestionSurchargeOption = async (booking, { requireCongestionSpac
     const congestionYard = await getYardSpaceAvailability(booking.containerSize, {
         areaType: "congestion",
         excludeBookingId: booking._id,
+        yard,
     });
     if (congestionYard.blockCount === 0) {
         return {
@@ -1343,7 +1348,7 @@ const resolveCongestionSurchargeOption = async (booking, { requireCongestionSpac
         },
     };
 };
-const validateYardAssignment = async ({ areaId, blockId, bay, row, tier, containerSize, bookingId }) => {
+const validateYardAssignment = async ({ areaId, blockId, bay, row, tier, containerSize, bookingId, yard, allowInitialAssignment = false, requestedYardId }) => {
     if (!areaId) {
         const error = new Error("Select yard area before approving the booking.");
         error.statusCode = 400;
@@ -1355,6 +1360,9 @@ const validateYardAssignment = async ({ areaId, blockId, bay, row, tier, contain
         error.statusCode = 404;
         throw error;
     }
+    const assignmentYard = allowInitialAssignment
+        ? await resolveApprovalYard({ requestedYardId, areaYard: area.yard, lockedYard: yard })
+        : (assertSameYard(yard, area.yard), null);
     if (area.status !== "active") {
         const error = new Error("Only active yard areas can be selected.");
         error.statusCode = 400;
@@ -1411,6 +1419,7 @@ const validateYardAssignment = async ({ areaId, blockId, bay, row, tier, contain
         throw error;
     }
     return {
+        yard: assignmentYard,
         area,
         block,
         bay: nextBay,
@@ -1550,6 +1559,7 @@ const createClientBooking = async (req, res) => {
         clientId: req.user._id,
     });
     const booking = await Booking_js_1.default.create({
+        yard: null, // Admin assigns the destination during pre-advice approval.
         client: req.user._id,
         bookingReference,
         containerNumber: normalizedContainer,
@@ -1586,6 +1596,7 @@ const createClientBooking = async (req, res) => {
         ],
     });
     await booking.populate("client", "name email companyName phoneNumber");
+    await booking.populate("yard", "name code address");
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:submitted", payload);
     (0, socket_js_1.emitToUser)(req.user._id, "booking:submitted", payload);
@@ -1659,6 +1670,7 @@ const resubmitClientBooking = async (req, res) => {
     booking.outDate = null;
     booking.clientRemarks = clientRemarks || "";
     booking.status = "pending_admin_approval";
+    booking.yard = null;
     booking.rejectionReason = "";
     booking.assignedArea = null;
     booking.assignedBlock = null;
@@ -1701,6 +1713,7 @@ const getClientBooking = async (req, res) => {
 };
 exports.getClientBooking = getClientBooking;
 const { buildAdminBookingQuery } = require("../services/adminListFilters.js");
+const { bookingYardScope, yardIdOf, resolveNewYard, resolveApprovalYard, assertSameYard } = require("../services/yardScope.js");
 const listAdminBookings = async (req, res) => {
     const query = buildAdminBookingQuery(req.query);
     const page = Math.max(Number(req.query.page) || 1, 1);
@@ -1851,6 +1864,9 @@ const approveBooking = async (req, res) => {
     if (!["pending_admin_approval", "rejected", "approved_area_assigned"].includes(booking.status)) {
         return res.status(400).json({ success: false, message: `Booking cannot be approved from ${booking.status}.` });
     }
+    if (booking.status === "approved_area_assigned" && !yardIdOf(booking.yard)) {
+        return res.status(409).json({ success: false, message: "Existing approved booking has no yard. Complete the yard migration first." });
+    }
     let plan;
     try {
         plan = await validateYardAssignment({
@@ -1861,6 +1877,9 @@ const approveBooking = async (req, res) => {
             tier: req.body.tier,
             containerSize: booking.containerSize,
             bookingId: booking._id,
+            yard: booking.status === "approved_area_assigned" ? booking.yard : null,
+            allowInitialAssignment: true,
+            requestedYardId: req.body.yardId,
         });
     }
     catch (error) {
@@ -1875,6 +1894,7 @@ const approveBooking = async (req, res) => {
     booking.rejectionReason = "";
     booking.approvedAt = new Date();
     booking.approvedBy = req.user._id;
+    booking.yard = plan.yard._id;
     booking.assignedArea = plan.area._id;
     booking.assignedBlock = plan.block._id;
     booking.assignedBay = plan.bay;
@@ -1943,6 +1963,7 @@ const approveBooking = async (req, res) => {
     if (previousBlockId && previousBlockId !== String(plan.block._id))
         await recalculateBlockOccupancy(previousBlockId);
     await booking.populate("client", "name email companyName phoneNumber");
+    await booking.populate("yard", "name code address");
     await booking.populate("assignedArea", "name code isCongestionArea");
     await booking.populate("assignedBlock", "name code teuSlots occupiedSlots bayCount rowCount tierCount containerSize");
     const payload = safeBooking(booking);
@@ -1951,12 +1972,13 @@ const approveBooking = async (req, res) => {
     (0, socket_js_1.emitToAdmins)("inventory:updated", payload);
     (0, socket_js_1.emitToUser)(booking.client?._id || booking.client, "booking:approved", payload);
     await notifyClient(booking, "Booking approved and QR generated", booking.loloPaymentStage === "gate_in"
-        ? "Your booking was approved. A booking number and QR value have been generated. Your Lift On / Lift Off payment must be completed at Gate-In before the container can proceed."
-        : "Your booking was approved. A booking number and QR value have been generated. Use the tracking page to view the latest status.", [
+        ? `Your booking was approved for ${payload.yardName || "the assigned yard"}. A booking number and QR value have been generated. Your Lift On / Lift Off payment must be completed at Gate-In before the container can proceed.`
+        : `Your booking was approved for ${payload.yardName || "the assigned yard"}. A booking number and QR value have been generated. Use the tracking page to view the latest status.`, [
         { label: "Booking Number", value: booking.bookingNumber },
         { label: "Container", value: booking.containerNumber },
         { label: "Driver", value: booking.driverName },
         { label: "Truck Plate", value: booking.truckPlateNumber },
+        { label: "Assigned Yard", value: payload.yardName },
         { label: "Assigned Area", value: payload.assignedAreaName },
         { label: "Slot", value: payload.assignedSlotNumber },
         { label: "Tracking Page", value: getBookingTrackingUrl(booking.bookingNumber) },
@@ -2063,6 +2085,7 @@ const updateBookingGateInDetails = async (req, res) => {
                 tier: booking.assignedTier,
                 containerSize: requestedContainerSize,
                 bookingId: booking._id,
+            yard: booking.yard,
             });
         }
     }
@@ -2422,7 +2445,15 @@ exports.updateBookingBillingOperation = updateBookingRateClassification;
 const getBookingCongestionSurchargeOption = async (req, res) => {
     const booking = await Booking_js_1.default.findById(req.params.id);
     if (!booking) return res.status(404).json({ success: false, message: "Booking not found." });
-    const option = await resolveCongestionSurchargeOption(booking);
+    let yard = booking.yard;
+    if (req.query?.yardId) {
+        try {
+            const selectedYard = await resolveNewYard(req.query.yardId);
+            if (!["pending_admin_approval", "rejected"].includes(booking.status)) assertSameYard(booking.yard, selectedYard._id);
+            yard = selectedYard._id;
+        } catch (error) { return handleValidationError(error, res); }
+    }
+    const option = await resolveCongestionSurchargeOption(booking, { yard });
     return res.json({ success: true, option });
 };
 exports.getBookingCongestionSurchargeOption = getBookingCongestionSurchargeOption;
@@ -3768,6 +3799,7 @@ const completeBookingGateOut = async (req, res) => {
     const releaseReport = await ReleaseReport_js_1.default.findOneAndUpdate({ booking: booking._id }, {
         $set: {
             reportNumber,
+            yard: booking.yard,
             client: booking.client,
             bookingReference: booking.bookingReference,
             bookingNumber: booking.bookingNumber || "",
@@ -3857,6 +3889,7 @@ const relocateBooking = async (req, res) => {
             tier: req.body.tier,
             containerSize: booking.containerSize,
             bookingId: booking._id,
+            yard: booking.yard,
         });
     }
     catch (error) {
@@ -3943,7 +3976,8 @@ const computeBookingSummary = ({ force = false } = {}) => {
     return promise;
 };
 const getBookingSummary = async (req, res) => {
-    const summary = await computeBookingSummary({ force: String(req.query?.refreshSummary || "false") === "true" });
+    const scope = bookingYardScope(req.query?.yardId);
+    const summary = Object.hasOwn(scope, "yard") ? normalizeBookingSummary((await Booking_js_1.default.aggregate([{ $match: scope }, ...bookingSummaryPipeline()]))[0]) : await computeBookingSummary({ force: String(req.query?.refreshSummary || "false") === "true" });
     return res.json({ success: true, summary });
 };
 exports.getBookingSummary = getBookingSummary;

@@ -1,4 +1,5 @@
 "use strict";
+const { yardScope, bookingYardScope } = require("./yardScope.js");
 
 // Keep the paginated tables, their counts, and the CSV downloads on the same
 // database predicates. Neither export function accepts a page or row limit.
@@ -18,7 +19,7 @@ const escapeRegex = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"
 
 const buildAdminBookingQuery = (params = {}) => {
   const { status, billingStatus, loadStatus, rateType, recordSource, clientId, search } = params;
-  const query = {};
+  const query = { ...bookingYardScope(params.yardId) };
   if (clientId && clientId !== "all") query.client = clientId;
   if (status && status !== "all") {
     const statuses = String(status).split(",").map((item) => item.trim()).filter(Boolean);
@@ -52,8 +53,8 @@ const buildAdminBookingQuery = (params = {}) => {
 const buildInventoryQueries = async (params = {}, { User, YardArea } = {}) => {
   const { areaId, blockId, status, clientId, search, loadStatus, rateType, recordSource, source = "all", view = "inventory" } = params;
   const isStorageView = String(view).toLowerCase() === "storage";
-  const query = { status: { $in: isStorageView ? INVENTORY_STORAGE_LEGACY_STATUSES : INVENTORY_LEGACY_STATUSES } };
-  const bookingQuery = { status: { $in: isStorageView ? INVENTORY_STORAGE_BOOKING_STATUSES : INVENTORY_BOOKING_STATUSES } };
+  const query = { ...yardScope(params.yardId), status: { $in: isStorageView ? INVENTORY_STORAGE_LEGACY_STATUSES : INVENTORY_LEGACY_STATUSES } };
+  const bookingQuery = { ...yardScope(params.yardId), status: { $in: isStorageView ? INVENTORY_STORAGE_BOOKING_STATUSES : INVENTORY_BOOKING_STATUSES } };
   const normalizedSource = ["all", "booking", "legacy"].includes(String(source)) ? String(source) : "all";
   const normalizedLoadStatus = String(loadStatus || "").toLowerCase() === "loaded" ? "laden" : String(loadStatus || "").toLowerCase();
   if (clientId && clientId !== "all") { query.client = clientId; bookingQuery.client = clientId; }

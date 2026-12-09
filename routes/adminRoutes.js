@@ -37,6 +37,11 @@ router.patch("/notifications/read-all", (0, asyncHandler_js_1.default)(notificat
 router.patch("/notifications/:id/read", (0, asyncHandler_js_1.default)(notificationController.markNotificationRead));
 
 router.use(auditMiddleware_js_1.auditAdminMutations);
+const yardMaster = require("../controllers/yardMasterController.js");
+router.get("/yards", (0, asyncHandler_js_1.default)(yardMaster.listYards));
+router.post("/yards", (0, authMiddleware_js_1.requirePermission)("yardSetup", "create"), (0, asyncHandler_js_1.default)(yardMaster.createYard));
+router.patch("/yards/:id", (0, authMiddleware_js_1.requirePermission)("yardSetup", "edit"), (0, asyncHandler_js_1.default)(yardMaster.updateYard));
+
 router.get(
   "/audit-logs",
   (0, authMiddleware_js_1.requirePermission)("reports", "view"),

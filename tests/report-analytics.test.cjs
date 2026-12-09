@@ -44,6 +44,7 @@ vm.runInNewContext(source, {
   exports: moduleRecord.exports,
   Date,
   require: (name) => {
+    if (name === "./yardScope.js") return require("../services/yardScope.js");
     if (name === "mongoose") return fakeMongoose;
     if (name === "../models/Booking.js") return { default: fakeBooking };
     if (name === "../models/ReleaseReport.js") return { default: fakeRelease };
@@ -113,4 +114,17 @@ test("CSV escapes quotes, line breaks and formula-leading user values", () => {
   assert.equal(csvCell('  +1+1'), '"\'  +1+1"');
   assert.equal(csvCell(125.25), '"125.25"');
   assert.equal(csvLine(["First", "Second"]), '"First","Second"\r\n');
+});
+
+ test("selected yard applies to both report aggregations, all yards adds no predicate", async () => {
+  const yardId = "507f1f77bcf86cd799439012";
+  const { bookingQuery, releaseQuery } = buildReportQueries(parseReportFilters({yardId, clientId}));
+  assert.equal(bookingQuery.yard.toString(), yardId);
+  assert.equal(releaseQuery.yard.toString(), yardId);
+  assert.equal(bookingQuery.client.toString(), clientId);
+  mockQueries.length = 0;
+  await getYardOverview(parseReportFilters({yardId}));
+  for (const query of mockQueries) assert.equal(query.pipeline[0].$match.yard.toString(), yardId);
+  assert.equal(buildReportQueries(parseReportFilters({yardId:"all"})).bookingQuery.yard, undefined);
+  assert.throws(() => parseReportFilters({yardId: {$ne:null}}), /Invalid yard ID/);
 });

@@ -14,6 +14,8 @@ const { csvLine } = require("../utils/reportCsv.js");
 const { getDashboardRange, getDashboardBuckets } = require("../utils/dashboardDateRange.js");
 const { actualBookingEntry, currentYardUtilization, historicalYardUtilization } = require("../utils/dashboardOccupancy.js");
 const InventoryContainer_js_1 = __importDefault(require("../models/InventoryContainer.js"));
+const { yardScope, yardIdOf } = require("../services/yardScope.js");
+const YardArea = require("../models/YardArea.js").default;
 const CURRENT_INVENTORY_STATUSES = [
     "gate_in_approved",
     "stored_in_assigned_area",
@@ -89,6 +91,7 @@ const safeReleaseReport = (report) => {
     const totalPaidAmount = roundMoney(Number(report.totalPaidAmount) || gateInPaymentTotal + gateOutPaymentTotal || getReleaseRevenue(report));
     return {
         id: String(report._id),
+        yardId: yardIdOf(report.yard), yardName: report.yard?.name || "",
         reportNumber: report.reportNumber,
         booking: report.booking ? String(report.booking?._id || report.booking) : "",
         bookingReference: report.bookingReference,
@@ -135,6 +138,7 @@ const fetchReleasePage = async (filters, pageArg, sizeArg) => {
     const page = Math.min(requestedPage, totalPages);
     const results = await ReleaseReport_js_1.default.find(releaseQuery)
         .populate("client", "name companyName email")
+        .populate("yard", "name code")
         .populate("booking", "paymentTransactions billingTotal")
         .sort({ releasedAt: -1, generatedAt: -1, _id: -1 })
         .skip((page - 1) * pageSize)
@@ -235,6 +239,7 @@ const exportReportsCsv = async (req, res) => {
         await send(["Content", section]);
         await send(["Date From", filters.startDate || "All"]);
         await send(["Date To", filters.endDate || "All"]);
+        await send(["Yard ID", filters.yardId || "All Yards"]);
         await send(["Client ID", filters.clientId || "All Clients"]);
         await send(["Container Load", filters.loadStatus]);
         await send(["Rate Classification", filters.rateType]);
@@ -264,10 +269,11 @@ const exportReportsCsv = async (req, res) => {
         }
         if (include("releases") && !res.destroyed) {
             await send([]);
-            await send(["Release Report", "Client", "Container", "Size (FT)", "Record Source", "Load Status", "Classification", "Released At (PH)", "Billing Days", "Gate-In Payment (PHP)", "Gate-Out Payment (PHP)", "Total Billing (PHP)", "Subtotal (PHP)", "VAT (PHP)", "Revenue (PHP)"]);
+            await send(["Release Report", "Yard", "Client", "Container", "Size (FT)", "Record Source", "Load Status", "Classification", "Released At (PH)", "Billing Days", "Gate-In Payment (PHP)", "Gate-Out Payment (PHP)", "Total Billing (PHP)", "Subtotal (PHP)", "VAT (PHP)", "Revenue (PHP)"]);
             const cursor = ReleaseReport_js_1.default.find(releaseQuery)
                 .populate("client", "name companyName email")
-                .populate("booking", "paymentTransactions billingTotal")
+                .populate("yard", "name code")
+        .populate("booking", "paymentTransactions billingTotal")
                 .sort({ releasedAt: -1, generatedAt: -1, _id: -1 })
                 .lean().cursor({ batchSize: 100 });
             try {
@@ -275,7 +281,7 @@ const exportReportsCsv = async (req, res) => {
                     if (res.destroyed) break;
                     const item = safeReleaseReport(raw);
                     const written = await send([
-                        item.reportNumber, item.clientName, item.containerNumber, item.containerSize,
+                        item.reportNumber, item.yardName || item.yardId, item.clientName, item.containerNumber, item.containerSize,
                         item.recordSource, item.containerLoadStatus, item.rateType, reportTime(item.releasedAt),
                         item.billingDays, item.gateInPaymentTotal, item.gateOutPaymentTotal,
                         item.totalBillingAmount, item.billingSubtotal, item.vatAmount, item.revenueTotal,
@@ -298,6 +304,7 @@ const exportReportsCsv = async (req, res) => {
 exports.exportReportsCsv = exportReportsCsv;
 
 const getOperationsDashboard = async (req, res) => {
+    const scope = yardScope(req.query?.yardId);
     const now = new Date();
     let range;
     try {
@@ -306,8 +313,10 @@ const getOperationsDashboard = async (req, res) => {
         if (error instanceof RangeError) return res.status(400).json({ success: false, message: error.message });
         throw error;
     }
+    const blockScope = scope.yard ? { area: { $in: await YardArea.distinct("_id", scope) } } : {};
     const [dashboardBookings, periodReleaseReports, currentInventoryBookings, currentLegacyInventory, yardBlocks, historicalInventory, recentAccounts, pendingClients, pendingBookings, gateOutRequests] = await Promise.all([
         Booking_js_1.default.find({
+            ...scope,
             $and: [
                 {
                     $or: [
@@ -321,19 +330,20 @@ const getOperationsDashboard = async (req, res) => {
                 { $or: [{ releasedAt: null }, { releasedAt: { $gt: range.start } }] },
             ],
         }).select("containerSize gateInApprovedAt storedAt inDate recordSource migrationDate historicalGateInDateType legacyRegisteredAt createdAt releasedAt status assignedBlock").lean(),
-        ReleaseReport_js_1.default.find({ releasedAt: { $gte: range.start, $lte: range.end } })
+        ReleaseReport_js_1.default.find({ ...scope, releasedAt: { $gte: range.start, $lte: range.end } })
             .select("releasedAt gateInAt revenueTotal totalPaidAmount gateInPaymentTotal gateOutPaymentTotal billingSubtotal vatAmount client booking")
             .populate("client", "name companyName email")
             .populate("booking", "paymentTransactions")
             .sort({ releasedAt: 1 })
             .lean(),
-        Booking_js_1.default.find({ status: { $in: CURRENT_INVENTORY_STATUSES } })
+        Booking_js_1.default.find({ ...scope, status: { $in: CURRENT_INVENTORY_STATUSES } })
             .select("containerNumber containerSize status rateType client outDate releasedAt gateOutGracePeriodMinutes gateInApprovedAt storedAt assignedBlock")
             .lean(),
-        InventoryContainer_js_1.default.find({ status: { $ne: "released" } })
+        InventoryContainer_js_1.default.find({ ...scope, status: { $ne: "released" } })
             .select("status containerNumber containerSize rateType block storageStartDate createdAt").lean(),
-        YardBlock_js_1.default.find({ status: { $in: ["active", "full"] } }).select("teuSlots occupiedSlots containerSize status").lean(),
+        YardBlock_js_1.default.find({ ...blockScope, status: { $in: ["active", "full"] } }).select("teuSlots occupiedSlots containerSize status").lean(),
         InventoryContainer_js_1.default.find({
+            ...scope,
             $or: [
                 { storageStartDate: { $lte: range.end } },
                 { createdAt: { $lte: range.end } },
@@ -341,8 +351,8 @@ const getOperationsDashboard = async (req, res) => {
         }).select("containerSize block status storageStartDate createdAt").lean(),
         User_js_1.default.find().select("name email userType role status companyName createdAt").sort({ createdAt: -1 }).limit(10).lean(),
         User_js_1.default.countDocuments({ userType: "client", status: { $in: ["pending", "resubmitted"] } }),
-        Booking_js_1.default.countDocuments({ status: "pending_admin_approval" }),
-        Booking_js_1.default.countDocuments({ status: "gate_out_requested" }),
+        Booking_js_1.default.countDocuments({ ...scope, status: "pending_admin_approval" }),
+        Booking_js_1.default.countDocuments({ ...scope, status: "gate_out_requested" }),
     ]);
     const dashboardNow = new Date();
     const defaultGraceMinutes = Math.max(Number(process.env.GATE_OUT_GRACE_PERIOD_MINUTES ?? 120) || 0, 0);

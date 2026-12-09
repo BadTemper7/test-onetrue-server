@@ -11,6 +11,7 @@ const { csvLine } = require("../utils/reportCsv.js");
 const clientId = "507f1f77bcf86cd799439011";
 const records = Array.from({ length: 1205 }, (_, index) => ({
   _id: `id-${index}`,
+  yard: { _id: "507f1f77bcf86cd799439012", name: "North Yard" },
   reportNumber: `REL-${String(index).padStart(5, "0")}`,
   client: { _id: clientId, companyName: index === 0 ? "=HYPERLINK(\"fake\")" : "Sample Company" },
   booking: { _id: `b-${index}`, paymentTransactions: [], billingTotal: 30 },
@@ -48,11 +49,11 @@ const fakeRelease = {
 };
 const reportService = {
   parseReportFilters: (filters) => ({
-    startDate: filters.startDate || "", endDate: filters.endDate || "",
+    yardId: filters.yardId || "", startDate: filters.startDate || "", endDate: filters.endDate || "",
     clientId: filters.clientId || "", loadStatus: filters.loadStatus || "all",
     rateType: filters.rateType || "all", recordSource: filters.recordSource || "all",
   }),
-  buildReportQueries: (filters) => ({ releaseQuery: { client: filters.clientId, containerLoadStatus: filters.loadStatus } }),
+  buildReportQueries: (filters) => ({ releaseQuery: { ...(filters.yardId ? {yard:filters.yardId} : {}), client: filters.clientId, containerLoadStatus: filters.loadStatus } }),
   getYardOverview: async () => ({ clientRevenue: [] }),
   parsePage: (page, pageSize) => ({ page: Number(page) || 1, pageSize: Number(pageSize) || 10 }),
 };
@@ -61,6 +62,8 @@ const source = fs.readFileSync(path.join(__dirname, "../controllers/reportContro
 vm.runInNewContext(source, {
   exports: exported,
   require: (name) => {
+    if (name === "../services/yardScope.js") return require("../services/yardScope.js");
+    if (name === "../models/YardArea.js") return {default:{}};
     if (name === "../models/Booking.js") return { __esModule: true, default: {} };
     if (name === "../models/User.js") return { __esModule: true, default: {} };
     if (name === "../models/YardBlock.js") return { __esModule: true, default: {} };
@@ -109,4 +112,17 @@ test("CSV exports ALL 1,205 filtered records, not table page or old 1,000 cap", 
   assert.equal(cursorClosed, true);
   assert.equal(res.writableEnded, true);
   assert.equal(capturedQuery.client, clientId);
+});
+
+test("release table and CSV use the same selected yard and expose its name", async () => {
+ const yardId = "507f1f77bcf86cd799439012";
+ const table = response();
+ await exported.getReportsReleases({query:{yardId,page:"1",pageSize:"10"}},table);
+ assert.equal(capturedQuery.yard, yardId);
+ assert.equal(table.payload.items[0].yardName, "North Yard");
+ const csv = response();
+ await exported.exportReportsCsv({query:{section:"releases",yardId}},csv);
+ assert.equal(capturedQuery.yard, yardId);
+ assert.ok(csv.body.includes('"Yard ID","'+yardId+'"'));
+ assert.ok(csv.body.includes('"North Yard"'));
 });

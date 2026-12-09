@@ -47,6 +47,7 @@ const backfillReleaseReports = async () => {
             const totalBillingAmount = roundMoney(gateInBillingTotal + gateOutBillingTotal);
             const releaseReport = await ReleaseReport_js_1.default.findOneAndUpdate({ booking: booking._id }, {
                 $set: {
+                    yard: booking.yard,
                     reportNumber: `REL-${booking.bookingReference}`,
                     client: booking.client,
                     bookingReference: booking.bookingReference,
