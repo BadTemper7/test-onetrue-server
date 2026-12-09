@@ -7,6 +7,7 @@ exports.emitToUser = exports.emitToAdmins = exports.getIO = exports.initSocket =
 const socket_io_1 = require("socket.io");
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
 const User_js_1 = __importDefault(require("../models/User.js"));
+const { canViewBookings } = require("../utils/realtimeAccess.js");
 let ioInstance = null;
 const initSocket = (httpServer, allowedOrigins = []) => {
     // Backward compatible with callers passing an origin array, while the
@@ -45,7 +46,7 @@ const initSocket = (httpServer, allowedOrigins = []) => {
             const canUseSocket = user
                 ? user.userType === "admin"
                     ? user.status === "active"
-                    : ["active", "verified", "pending", "resubmitted", "rejected"].includes(user.status)
+                    : user.userType === "client" && ["active", "verified", "pending", "resubmitted", "rejected"].includes(user.status)
                 : false;
             if (!canUseSocket) {
                 return next(new Error("Socket user is not authorized."));
@@ -55,6 +56,7 @@ const initSocket = (httpServer, allowedOrigins = []) => {
                 email: user.email,
                 role: user.role,
                 userType: user.userType,
+                canViewBookings: canViewBookings(user),
             };
             next();
         }
@@ -64,8 +66,10 @@ const initSocket = (httpServer, allowedOrigins = []) => {
     });
     io.on("connection", (socket) => {
         socket.join(`user:${socket.user.id}`);
-        if (socket.user.userType === "admin")
+        if (socket.user.userType === "admin") {
             socket.join("admins");
+            if (socket.user.canViewBookings) socket.join("booking-admins");
+        }
         if (socket.user.userType === "client")
             socket.join("clients");
         socket.emit("socket:connected", {
@@ -83,12 +87,15 @@ exports.getIO = getIO;
 const emitToAdmins = (event, payload) => {
     if (!ioInstance)
         return;
+    // Booking events are invalidation hints; never broadcast full private booking records.
+    if (event.startsWith("booking:")) return ioInstance.to("booking-admins").emit(event, {});
     ioInstance.to("admins").emit(event, payload);
 };
 exports.emitToAdmins = emitToAdmins;
 const emitToUser = (userId, event, payload) => {
     if (!ioInstance || !userId)
         return;
-    ioInstance.to(`user:${userId}`).emit(event, payload);
+    const target = userId?._id || userId;
+    ioInstance.to(`user:${target}`).emit(event, event.startsWith("booking:") ? {} : payload);
 };
 exports.emitToUser = emitToUser;

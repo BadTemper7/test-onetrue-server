@@ -6,12 +6,13 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.markAllNotificationsRead = exports.markNotificationRead = exports.listClientNotifications = void 0;
 const Notification_js_1 = __importDefault(require("../models/Notification.js"));
 const notificationService_js_1 = require("../utils/notificationService.js");
+const { notificationScope } = require("../utils/realtimeAccess.js");
 const listClientNotifications = async (req, res) => {
     const requestedLimit = Number(req.query.limit || 30);
     const limit = Math.min(Math.max(Number.isFinite(requestedLimit) ? requestedLimit : 30, 1), 100);
     const [notifications, unreadCount] = await Promise.all([
-        Notification_js_1.default.find({ recipient: req.user._id }).sort({ createdAt: -1 }).limit(limit),
-        Notification_js_1.default.countDocuments({ recipient: req.user._id, readAt: null }),
+        Notification_js_1.default.find(notificationScope(req.user)).sort({ createdAt: -1 }).limit(limit),
+        Notification_js_1.default.countDocuments({ ...notificationScope(req.user), readAt: null }),
     ]);
     return res.json({
         success: true,
@@ -23,7 +24,7 @@ exports.listClientNotifications = listClientNotifications;
 const markNotificationRead = async (req, res) => {
     const notification = await Notification_js_1.default.findOne({
         _id: req.params.id,
-        recipient: req.user._id,
+        ...notificationScope(req.user),
     });
     if (!notification) {
         return res.status(404).json({ success: false, message: "Notification not found." });
@@ -41,7 +42,7 @@ exports.markNotificationRead = markNotificationRead;
 const markAllNotificationsRead = async (req, res) => {
     const readAt = new Date();
     const result = await Notification_js_1.default.updateMany({
-        recipient: req.user._id,
+        ...notificationScope(req.user),
         readAt: null,
     }, { $set: { readAt } });
     return res.json({

@@ -43,7 +43,7 @@ const createClientNotification = async ({ recipient, type = "general", title, me
             metadata,
         });
         const payload = (0, exports.safeNotification)(notification);
-        (0, socket_js_1.emitToUser)(recipient, "notification:created", payload);
+        (0, socket_js_1.emitToUser)(recipient, "notification:created", type === "admin_booking" ? { id: payload.id } : payload);
         return payload;
     }
     catch (error) {

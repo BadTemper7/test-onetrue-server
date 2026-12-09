@@ -1140,8 +1140,9 @@ const safeBooking = (booking) => {
         updatedAt: doc.updatedAt,
     };
 };
+const { persistBookingRequestAlerts } = require("../utils/bookingRealtime.js");
 const notifyClient = async (booking, title, message, details = [], options = {}) => {
-    const populated = booking.client?.email ? booking : await booking.populate("client", "name email companyName");
+    const populated = booking;
     const recipient = populated.client?._id || populated.client;
     if (!recipient)
         return;
@@ -1588,6 +1589,7 @@ const createClientBooking = async (req, res) => {
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:submitted", payload);
     (0, socket_js_1.emitToUser)(req.user._id, "booking:submitted", payload);
+    await persistBookingRequestAlerts("booking:submitted", booking);
     await notifyClient(booking, "Booking submitted for pre-advice review", "Your booking has been received and is now visible in the admin Pre-Advice module for verification.", [
         { label: "Container", value: booking.containerNumber },
         { label: "Container Size", value: `${booking.containerSize}ft` },
@@ -1676,6 +1678,7 @@ const resubmitClientBooking = async (req, res) => {
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:resubmitted", payload);
     (0, socket_js_1.emitToUser)(req.user._id, "booking:resubmitted", payload);
+    await persistBookingRequestAlerts("booking:resubmitted", booking);
     (0, socket_js_1.emitToAdmins)("yard:slot_released", { bookingId: payload.id, previousBlockId });
     await notifyClient(booking, "Booking resubmitted", "Your booking has been resubmitted and is waiting for admin approval again.", [
         { label: "Container", value: booking.containerNumber },
@@ -1832,6 +1835,11 @@ const deleteBooking = async (req, res) => {
     (0, socket_js_1.emitToAdmins)("yard:slot_released", payload);
     if (clientId)
         (0, socket_js_1.emitToUser)(clientId, "booking:deleted", payload);
+    if (clientId) await (0, notificationService_js_1.createClientNotification)({
+        recipient: clientId, type: "booking", title: "Booking removed",
+        message: "An admin removed your booking. Contact OTLI if you need assistance.",
+        bookingReference, containerNumber: booking.containerNumber || "", actionPath: "/booking-history",
+    });
 
     return res.json({ success: true, message: `Booking ${bookingReference} deleted successfully.`, booking: payload });
 };
@@ -2681,6 +2689,7 @@ const submitBookingPayment = async (req, res) => {
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:payment_submitted", payload);
     (0, socket_js_1.emitToUser)(req.user._id, "booking:payment_submitted", payload);
+    await persistBookingRequestAlerts("booking:payment_submitted", booking);
     await notifyClient(booking, `${stageLabel} payment submitted`, "Your payment proof was submitted and is now under admin review.", [
         { label: "Reference Number", value: booking.paymentReferenceNumber },
         { label: "Amount", value: `PHP ${paymentBalanceDue.toLocaleString()}` },
@@ -3061,6 +3070,7 @@ const updateApprovedPaymentAmount = async (req, res) => {
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:payment_amount_updated", payload);
     (0, socket_js_1.emitToUser)(booking.client?._id || booking.client, "booking:payment_amount_updated", payload);
+    await notifyClient(booking, "Payment amount updated", "An admin corrected your approved payment amount. Please review the latest payment details in Booking History.");
     if (releaseReport) {
         (0, socket_js_1.emitToAdmins)("report:updated", {
             booking: payload,
@@ -3137,6 +3147,7 @@ const processBookingGateOutRequest = async ({ booking, req, res, requestedBy = "
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:gate_out_requested", payload);
     (0, socket_js_1.emitToUser)(clientUserId, "booking:gate_out_requested", payload);
+    if (requestedBy === "client") await persistBookingRequestAlerts("booking:gate_out_requested", booking);
     await notifyClient(
         booking,
         requestedBy === "admin" ? "Gate-out scheduled by yard administrator" : "Gate-out date submitted",
@@ -3192,6 +3203,7 @@ const cancelBooking = async (req, res) => {
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:cancelled", payload);
     (0, socket_js_1.emitToUser)(booking.client?._id || booking.client, "booking:cancelled", payload);
+    await notifyClient(booking, "Booking cancelled", "An admin cancelled your booking. Please review the booking details or contact OTLI.");
     return res.json({ success: true, message: "Booking cancelled.", booking: payload });
 };
 exports.cancelBooking = cancelBooking;
@@ -3314,6 +3326,7 @@ const requestGateOutReversal = async (req, res) => {
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:gate_out_reversal_requested", payload);
     (0, socket_js_1.emitToUser)(req.user._id, "booking:gate_out_reversal_requested", payload);
+    await persistBookingRequestAlerts("booking:gate_out_reversal_requested", booking);
     await notifyClient(booking, "Gate-Out reversal requested", "Your reversal request was submitted for admin review. The container remains blocked from release while the request is pending.", [
         { label: "Container", value: booking.containerNumber },
         { label: "Reason", value: reason },

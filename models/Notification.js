@@ -17,6 +17,7 @@ const notificationSchema = new mongoose_1.default.Schema({
     readAt: { type: Date, default: null, index: true },
 }, { timestamps: true });
 notificationSchema.index({ recipient: 1, createdAt: -1 });
+notificationSchema.index({ recipient: 1, updatedAt: -1, _id: -1 });
 notificationSchema.index({ recipient: 1, readAt: 1, createdAt: -1 });
 notificationSchema.index(
     { recipient: 1, type: 1, "metadata.noticeKey": 1 },

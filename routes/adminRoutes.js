@@ -29,6 +29,13 @@ const emailUsageController = require("../controllers/emailUsageController.js");
 const emailMonitoringController = require("../controllers/emailMonitoringController.js");
 const router = express_1.default.Router();
 router.use(authMiddleware_js_1.protect, authMiddleware_js_1.adminOnly);
+const realtimeController = require("../controllers/realtimeController.js");
+router.get("/realtime/revision", (0, asyncHandler_js_1.default)(realtimeController.getRealtimeRevision));
+const notificationController = require("../controllers/notificationController.js");
+router.get("/notifications", (0, asyncHandler_js_1.default)(notificationController.listClientNotifications));
+router.patch("/notifications/read-all", (0, asyncHandler_js_1.default)(notificationController.markAllNotificationsRead));
+router.patch("/notifications/:id/read", (0, asyncHandler_js_1.default)(notificationController.markNotificationRead));
+
 router.use(auditMiddleware_js_1.auditAdminMutations);
 router.get(
   "/audit-logs",

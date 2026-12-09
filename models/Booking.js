@@ -283,6 +283,8 @@ bookingSchema.index({ assignedBlock: 1, assignedBay: 1, assignedRow: 1, assigned
 bookingSchema.index({ containerNumber: 1, status: 1 });
 bookingSchema.index({ status: 1, billingStatus: 1, createdAt: -1 });
 bookingSchema.index({ client: 1, createdAt: -1 });
+bookingSchema.index({ updatedAt: -1, _id: -1 });
+bookingSchema.index({ client: 1, updatedAt: -1, _id: -1 });
 bookingSchema.index({ inDate: 1, status: 1 });
 bookingSchema.index({ status: 1, gateInApprovedAt: -1, storedAt: -1, updatedAt: -1 });
 bookingSchema.index({ status: 1, updatedAt: -1 });

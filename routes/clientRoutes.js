@@ -17,6 +17,9 @@ const paymentTypeController_js_1 = require("../controllers/paymentTypeController
 const notificationController_js_1 = require("../controllers/notificationController.js");
 const router = express_1.default.Router();
 router.use(authMiddleware_js_1.protect, authMiddleware_js_1.clientOnly);
+const realtimeController = require("../controllers/realtimeController.js");
+router.get("/realtime/revision", (0, asyncHandler_js_1.default)(realtimeController.getRealtimeRevision));
+
 router.patch(
   "/account/resubmit",
   uploadMiddleware_js_1.clientRegistrationUpload,
