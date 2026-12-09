@@ -5,6 +5,8 @@ const bookingController = require("./bookingController.js");
 const inventoryController = require("./inventoryController.js");
 const yardController = require("./yardController.js");
 const { loadStorageOccupancy } = require("../utils/storageOccupancy.js");
+const Booking = require("../models/Booking.js").default;
+const { buildAdminBookingQuery } = require("../services/adminListFilters.js");
 
 const captureController = (handler, req) => new Promise((resolve, reject) => {
     let statusCode = 200;
@@ -25,22 +27,52 @@ const captureController = (handler, req) => new Promise((resolve, reject) => {
     Promise.resolve(handler(req, res)).catch(reject);
 });
 
+// Shared by the dedicated tracking KPI API and the backwards-compatible
+// optional filteredSummary field. Pagination never enters the aggregation.
+const calculateFilteredTrackingSummary = (query = {}) => Booking.aggregate([
+    { $match: buildAdminBookingQuery(query) },
+    { $group: {
+        _id: null, total: { $sum: 1 },
+        completed: { $sum: { $cond: [{ $eq: ["$status", "completed_gate_out_done"] }, 1, 0] } },
+        active: { $sum: { $cond: [{ $in: ["$status", ["rejected", "cancelled", "completed_gate_out_done"]] }, 0, 1] } },
+    } },
+]).then(([row]) => ({ total: row?.total || 0, completed: row?.completed || 0, active: row?.active || 0 }));
+
+const getTrackingSummary = async (req, res) => {
+    const summary = await calculateFilteredTrackingSummary(req.query);
+    return res.json({ success: true, summary });
+};
+exports.getTrackingSummary = getTrackingSummary;
+
 const getBookingModuleData = async (req, res) => {
-    const [table, summary] = await Promise.all([
-        captureController(bookingController.listAdminBookings, req),
-        captureController(bookingController.getBookingSummary, req),
-    ]);
+    const summaryOnly = String(req.query?.summaryOnly || "false") === "true";
+    if (summaryOnly) {
+        const payload = await captureController(bookingController.getBookingSummary, req);
+        return res.json({ success: true, summary: payload.summary || {} });
+    }
+    const includeSummary = String(req.query?.includeSummary || "true") !== "false";
+    const tablePromise = captureController(bookingController.listAdminBookings, req);
+    const summaryPromise = includeSummary ? captureController(bookingController.getBookingSummary, req) : Promise.resolve(null);
+    // Counts for Container Tracking follow the exact same filters as its table,
+    // independently of page and limit. Other booking module consumers retain
+    // their existing global summary contract unless they opt in.
+    const includeFilteredSummary = String(req.query?.includeFilteredSummary || "false") === "true";
+    const filteredPromise = includeFilteredSummary ? calculateFilteredTrackingSummary(req.query) : Promise.resolve(null);
+    const [table, summary, filteredSummary] = await Promise.all([tablePromise, summaryPromise, filteredPromise]);
     return res.json({
         success: true,
         bookings: table.bookings || [],
         pagination: table.pagination || { page: 1, currentPage: 1, limit: 10, perPage: 10, total: 0, totalPages: 1 },
-        summary: summary.summary || {},
+        ...(includeSummary ? { summary: summary?.summary || {} } : {}),
+        ...(includeFilteredSummary ? { filteredSummary } : {}),
     });
 };
 exports.getBookingModuleData = getBookingModuleData;
 
 const getInventoryModuleData = async (req, res) => {
     const includeMeta = String(req.query.includeMeta || "false").toLowerCase() === "true";
+    const summaryOnly = String(req.query.view || "").toLowerCase() === "storage"
+        && String(req.query.summaryOnly || "false").toLowerCase() === "true";
     const includeBlocks = Boolean(req.query.areaId);
     const includeStorageOccupancy = String(req.query.view || "").toLowerCase() === "storage"
         && String(req.query.includeStorageOccupancy || "false").toLowerCase() === "true";
@@ -54,8 +86,9 @@ const getInventoryModuleData = async (req, res) => {
                 ? "true" : String(req.query.includeStats || "false"),
         },
     };
-    const tablePromise = captureController(inventoryController.listInventoryContainers, tableReq);
-    if (!includeMeta && !includeBlocks && !includeStorageOccupancy) {
+    // A storage overview needs no container rows, counting/pagination or 3D payload.
+    const tablePromise = summaryOnly ? Promise.resolve({}) : captureController(inventoryController.listInventoryContainers, tableReq);
+    if (!includeMeta && !includeBlocks && !includeStorageOccupancy && !summaryOnly) {
         const table = await tablePromise;
         return res.json({ success: true, ...table });
     }
@@ -63,8 +96,12 @@ const getInventoryModuleData = async (req, res) => {
     const tasks = [tablePromise];
     if (includeMeta) {
         tasks.push(captureController(yardController.listYardAreas, req));
-        tasks.push(captureController(yardController.getYardSummary, req));
-        tasks.push(captureController(inventoryController.listInventoryClients, req));
+        // Storage Monitoring only needs area metadata and physical occupancy.
+        // Avoid unrelated Inventory summary and client queries in this view.
+        if (!summaryOnly) {
+            tasks.push(captureController(yardController.getYardSummary, req));
+            tasks.push(captureController(inventoryController.listInventoryClients, req));
+        }
     }
     if (includeBlocks) {
         tasks.push(captureController(yardController.listYardBlocks, { ...req, params: { ...(req.params || {}), areaId: req.query.areaId } }));
@@ -79,23 +116,27 @@ const getInventoryModuleData = async (req, res) => {
     let blocks = null;
     if (includeMeta) {
         areas = results[index++]?.areas || [];
-        summary = results[index++]?.summary || null;
-        clients = results[index++]?.clients || [];
+        if (!summaryOnly) {
+            summary = results[index++]?.summary || null;
+            clients = results[index++]?.clients || [];
+        }
     }
     if (includeBlocks) blocks = results[index++]?.blocks || [];
     const storageOccupancy = includeStorageOccupancy ? results[index++] : null;
 
     return res.json({
         success: true,
-        containers: table.containers || [],
-        visualContainers: table.visualContainers || [],
-        visualizationTruncated: Boolean(table.visualizationTruncated),
-        pagination: table.pagination || { page: 1, currentPage: 1, limit: 10, perPage: 10, total: 0, totalPages: 1 },
-        stats: table.stats,
-        truncated: Boolean(table.truncated),
-        ...(includeMeta ? { areas, summary, clients } : {}),
+        ...(summaryOnly ? {} : {
+            containers: table.containers || [],
+            visualContainers: table.visualContainers || [],
+            visualizationTruncated: Boolean(table.visualizationTruncated),
+            pagination: table.pagination || { page: 1, currentPage: 1, limit: 10, perPage: 10, total: 0, totalPages: 1 },
+            stats: table.stats,
+            truncated: Boolean(table.truncated),
+        }),
+        ...(includeMeta ? (summaryOnly ? { areas } : { areas, summary, clients }) : {}),
         ...(includeBlocks ? { blocks } : {}),
-        ...(includeStorageOccupancy ? { storageOccupancy } : {}),
+        ...(includeStorageOccupancy ? { storageOccupancy, storageApiVersion: 5 } : {}),
     });
 };
 exports.getInventoryModuleData = getInventoryModuleData;

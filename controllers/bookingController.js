@@ -14,8 +14,6 @@ const SpecialRate_js_1 = __importDefault(require("../models/SpecialRate.js"));
 const PaymentType_js_1 = __importDefault(require("../models/PaymentType.js"));
 const ReleaseReport_js_1 = __importDefault(require("../models/ReleaseReport.js"));
 const localFileStorage_js_1 = require("../utils/localFileStorage.js");
-const mailer_js_1 = require("../config/mailer.js");
-const emailTemplates_js_1 = require("../utils/emailTemplates.js");
 const socket_js_1 = require("../socket/socket.js");
 const bookingNumber_js_1 = require("../utils/bookingNumber.js");
 const billingDays_js_1 = require("../utils/billingDays.js");
@@ -1142,30 +1140,6 @@ const safeBooking = (booking) => {
         updatedAt: doc.updatedAt,
     };
 };
-const notifyEmail = async ({ to, subject, title, booking, message, details = [], qrCodeValue = "", trackingUrl = "" }) => {
-    if (!to)
-        return;
-    try {
-        await (0, mailer_js_1.sendEmail)({
-            to,
-            subject,
-            html: (0, emailTemplates_js_1.bookingStatusEmailTemplate)({
-                title,
-                reference: booking.bookingReference,
-                status: booking.status,
-                billingStatus: booking.billingStatus,
-                message,
-                details,
-                qrCodeValue,
-                trackingUrl,
-            }),
-            text: `${title}\n${message}\nBooking: ${booking.bookingReference}\nStatus: ${booking.status}\nBilling: ${booking.billingStatus}`,
-        });
-    }
-    catch (error) {
-        console.error("[booking-email] failed", { to, subject, error: error.message });
-    }
-};
 const notifyClient = async (booking, title, message, details = [], options = {}) => {
     const populated = booking.client?.email ? booking : await booking.populate("client", "name email companyName");
     const recipient = populated.client?._id || populated.client;
@@ -1185,29 +1159,6 @@ const notifyClient = async (booking, title, message, details = [], options = {})
             billingStatus: populated.billingStatus || "",
             details,
         },
-    });
-    await notifyEmail({
-        to: populated.client?.email,
-        subject: `${title} - ${populated.bookingReference}`,
-        title,
-        booking: populated,
-        message,
-        details,
-        qrCodeValue: options.qrCodeValue || populated.qrCodeValue || "",
-        trackingUrl: options.trackingUrl || "",
-    });
-};
-const notifyAdmin = async (booking, title, message, details = []) => {
-    const adminEmail = process.env.SUPER_ADMIN_EMAIL;
-    if (!adminEmail)
-        return;
-    await notifyEmail({
-        to: adminEmail,
-        subject: `${title} - ${booking.bookingReference}`,
-        title,
-        booking,
-        message,
-        details,
     });
 };
 const uploadBookingPreAdviceDocuments = async ({ files, bookingReference, clientId }) => {
@@ -1642,10 +1593,6 @@ const createClientBooking = async (req, res) => {
         { label: "Container Size", value: `${booking.containerSize}ft` },
         { label: "In Date", value: booking.inDate ? booking.inDate.toLocaleString() : "-" },
     ]);
-    await notifyAdmin(booking, "New booking pre-advice", "A client created a booking. It is ready for verification in the Pre-Advice module.", [
-        { label: "Client", value: getClientDisplayName(booking.client) },
-        { label: "Container", value: booking.containerNumber },
-    ]);
     return res.status(201).json({ success: true, message: "Booking submitted as pre-advice. Please wait for admin verification.", booking: payload });
 };
 exports.createClientBooking = createClientBooking;
@@ -1734,10 +1681,6 @@ const resubmitClientBooking = async (req, res) => {
         { label: "Container", value: booking.containerNumber },
         { label: "Status", value: "Pending Admin Approval" },
     ]);
-    await notifyAdmin(booking, "Booking resubmitted", "A client resubmitted a rejected booking. Admin must review and assign a yard location again.", [
-        { label: "Client", value: getClientDisplayName(booking.client) },
-        { label: "Container", value: booking.containerNumber },
-    ]);
     return res.json({ success: true, message: "Booking resubmitted. Please wait for admin approval.", booking: payload });
 };
 exports.resubmitClientBooking = resubmitClientBooking;
@@ -1754,41 +1697,9 @@ const getClientBooking = async (req, res) => {
     return res.json({ success: true, booking: safeBooking(booking) });
 };
 exports.getClientBooking = getClientBooking;
+const { buildAdminBookingQuery } = require("../services/adminListFilters.js");
 const listAdminBookings = async (req, res) => {
-    const { status, billingStatus, loadStatus, rateType, recordSource, clientId, search } = req.query;
-    const query = {};
-    if (clientId && clientId !== "all")
-        query.client = clientId;
-    if (status && status !== "all") {
-        const statuses = String(status).split(",").map((item) => item.trim()).filter(Boolean);
-        query.status = statuses.length > 1 ? { $in: statuses } : statuses[0];
-    }
-    if (billingStatus && billingStatus !== "all")
-        query.billingStatus = billingStatus;
-    if (["empty", "laden"].includes(String(loadStatus || "").toLowerCase()))
-        query.containerLoadStatus = String(loadStatus).toLowerCase();
-    if (["local", "international"].includes(String(rateType || "").toLowerCase()))
-        query.rateType = String(rateType).toLowerCase();
-    const normalizedRecordSource = String(recordSource || "").toLowerCase();
-    if (normalizedRecordSource === "client_booking") {
-        query.$and = [
-            ...(query.$and || []),
-            { $or: [{ recordSource: "client_booking" }, { recordSource: { $exists: false } }, { recordSource: "" }] },
-        ];
-    }
-    else if (["admin_manual", "legacy_migration"].includes(normalizedRecordSource)) {
-        query.recordSource = normalizedRecordSource;
-    }
-    if (search) {
-        const term = String(search).trim();
-        query.$or = [
-            { bookingReference: { $regex: term, $options: "i" } },
-            { bookingNumber: { $regex: term, $options: "i" } },
-            { legacyRegistrationNumber: { $regex: term, $options: "i" } },
-            { containerNumber: { $regex: term, $options: "i" } },
-            { shippingLine: { $regex: term, $options: "i" } },
-        ];
-    }
+    const query = buildAdminBookingQuery(req.query);
     const page = Math.max(Number(req.query.page) || 1, 1);
     const limit = Math.min(Math.max(Number(req.query.limit || req.query.pageSize) || 10, 1), 100);
     const allowedSortFields = new Set(["createdAt", "updatedAt", "inDate", "outDate", "containerNumber", "bookingReference", "status"]);
@@ -2774,10 +2685,6 @@ const submitBookingPayment = async (req, res) => {
         { label: "Reference Number", value: booking.paymentReferenceNumber },
         { label: "Amount", value: `PHP ${paymentBalanceDue.toLocaleString()}` },
     ]);
-    await notifyAdmin(booking, `${stageLabel} payment submitted for review`, "A client submitted proof of payment for review.", [
-        { label: "Client", value: getClientDisplayName(booking.client) },
-        { label: "Reference Number", value: booking.paymentReferenceNumber },
-    ]);
     return res.json({ success: true, message: `${stageLabel} payment submitted for admin review.`, booking: payload });
 };
 exports.submitBookingPayment = submitBookingPayment;
@@ -3243,18 +3150,6 @@ const processBookingGateOutRequest = async ({ booking, req, res, requestedBy = "
             { label: "Gate-Out Balance Due", value: `PHP ${gateOutBalanceDue.toLocaleString()}` },
         ]
     );
-    await notifyAdmin(
-        booking,
-        requestedBy === "admin" ? "Gate-out initiated from Inventory" : "Gate-out requested",
-        requestedBy === "admin"
-            ? "An administrator initiated Gate-Out for a stored container from the Inventory module."
-            : "A client has submitted Date Out and requested gate-out release.",
-        [
-            { label: "Client", value: getClientDisplayName(booking.client) },
-            { label: "Container", value: booking.containerNumber },
-            { label: "Date Out", value: booking.outDate ? booking.outDate.toLocaleString() : "-" },
-        ]
-    );
     return res.json({
         success: true,
         message: requestedBy === "admin"
@@ -3423,11 +3318,6 @@ const requestGateOutReversal = async (req, res) => {
         { label: "Container", value: booking.containerNumber },
         { label: "Reason", value: reason },
     ], { notificationType: "gate_out_reversal_requested" });
-    await notifyAdmin(booking, "Gate-Out reversal requested", "A client requested that an approved Gate-Out be returned to storage.", [
-        { label: "Client", value: getClientDisplayName(booking.client) },
-        { label: "Container", value: booking.containerNumber },
-        { label: "Reason", value: reason },
-    ]);
     return res.json({ success: true, message: "Gate-Out reversal request submitted for admin review.", booking: payload });
 };
 exports.requestGateOutReversal = requestGateOutReversal;
@@ -4011,30 +3901,36 @@ const getPublicBookingByNumber = async (req, res) => {
     if (!booking) {
         return res.status(404).json({ success: false, message: "Booking number was not found." });
     }
+    const publicBooking = safeBooking(booking);
+    publicBooking.documents = [];
+    publicBooking.paymentProofs = [];
+    publicBooking.paymentTypeSnapshot = { ...publicBooking.paymentTypeSnapshot, qrUrl: "" };
+    publicBooking.paymentTransactions = publicBooking.paymentTransactions.map((transaction) => ({ ...transaction, proofs: [], paymentTypeSnapshot: { ...transaction.paymentTypeSnapshot, qrUrl: "" } }));
     return res.json({
         success: true,
-        booking: safeBooking(booking),
+        booking: publicBooking,
         trackingUrl: getBookingTrackingUrl(booking.bookingNumber || booking.bookingReference),
     });
 };
 exports.getPublicBookingByNumber = getPublicBookingByNumber;
-const getBookingSummary = async (req, res) => {
-    const [total, pending, approved, gateIn, stored, gateOutRequested, gateOutReversalRequested, completed, unpaid, paymentReview, paid] = await Promise.all([
-        Booking_js_1.default.countDocuments(),
-        Booking_js_1.default.countDocuments({ status: "pending_admin_approval" }),
-        Booking_js_1.default.countDocuments({ status: "approved_area_assigned" }),
-        Booking_js_1.default.countDocuments({ status: "gate_in_approved" }),
-        Booking_js_1.default.countDocuments({ status: "stored_in_assigned_area" }),
-        Booking_js_1.default.countDocuments({ status: "gate_out_requested" }),
-        Booking_js_1.default.countDocuments({ status: "gate_out_reversal_requested" }),
-        Booking_js_1.default.countDocuments({ status: "completed_gate_out_done" }),
-        Booking_js_1.default.countDocuments({ billingStatus: "unpaid" }),
-        Booking_js_1.default.countDocuments({ billingStatus: "payment_under_review" }),
-        Booking_js_1.default.countDocuments({ billingStatus: "paid_approved" }),
-    ]);
-    return res.json({
-        success: true,
-        summary: { total, pending, approved, gateIn, stored, gateOutRequested, gateOutReversalRequested, completed, unpaid, paymentReview, paid },
+const { bookingSummaryPipeline, normalizeBookingSummary } = require("../utils/adminMetrics.js");
+let bookingSummaryCache = { value: null, expires: 0, promise: null };
+const computeBookingSummary = ({ force = false } = {}) => {
+    if (!force && bookingSummaryCache.value && bookingSummaryCache.expires > Date.now()) return Promise.resolve(bookingSummaryCache.value);
+    if (bookingSummaryCache.promise) return bookingSummaryCache.promise;
+    const promise = Booking_js_1.default.aggregate(bookingSummaryPipeline()).then((rows) => {
+        const summary = normalizeBookingSummary(rows[0]);
+        bookingSummaryCache = { value: summary, expires: Date.now() + 12000, promise: null };
+        return summary;
+    }).catch((error) => {
+        bookingSummaryCache.promise = null;
+        throw error;
     });
+    bookingSummaryCache.promise = promise;
+    return promise;
+};
+const getBookingSummary = async (req, res) => {
+    const summary = await computeBookingSummary({ force: String(req.query?.refreshSummary || "false") === "true" });
+    return res.json({ success: true, summary });
 };
 exports.getBookingSummary = getBookingSummary;

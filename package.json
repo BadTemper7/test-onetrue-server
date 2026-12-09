@@ -11,7 +11,18 @@
     "start": "node server.js",
     "dev": "nodemon server.js",
     "seed": "node seed/seedSuperAdmin.js",
-    "backfill:release-reports": "node seed/backfillReleaseReports.js"
+    "backfill:release-reports": "node seed/backfillReleaseReports.js",
+    "test:email": "node --test tests/email-policy.test.js",
+    "test:reports": "node --test tests/report-*.test.cjs",
+    "test:registration": "node --test tests/*.test.js",
+    "test:integration": "node --test tests/*.test.js",
+    "check:connections": "node scripts/check-three-projects.cjs",
+    "email:monitoring-indexes": "node scripts/setup-email-monitoring-indexes.cjs",
+    "test:operations": "node --test tests/operational-exports.test.cjs",
+    "audit:occupancy": "node scripts/audit-dashboard-occupancy.cjs",
+    "migrate:documents": "node scripts/migrate-documents-r2.js",
+    "index:documents": "node scripts/create-document-indexes.js",
+    "test:documents": "node --test tests/private-documents.test.cjs"
   },
   "dependencies": {
     "bcryptjs": "2.4.3",

@@ -5,17 +5,15 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.getOperationsDashboard = exports.getYardContainerReport = void 0;
 const Booking_js_1 = __importDefault(require("../models/Booking.js"));
+const { yardBookingPipeline, summarizeYardBookingGroups } = require("../utils/adminMetrics.js");
 const User_js_1 = __importDefault(require("../models/User.js"));
 const YardBlock_js_1 = __importDefault(require("../models/YardBlock.js"));
 const ReleaseReport_js_1 = __importDefault(require("../models/ReleaseReport.js"));
-const ACTIVE_YARD_STATUSES = [
-    "approved_area_assigned",
-    "gate_in_approved",
-    "stored_in_assigned_area",
-    "gate_out_requested",
-    "gate_out_approved",
-    "gate_out_reversal_requested",
-];
+const { parseReportFilters, buildReportQueries, getYardOverview, parsePage } = require("../services/yardReportService.js");
+const { csvLine } = require("../utils/reportCsv.js");
+const { getDashboardRange, getDashboardBuckets } = require("../utils/dashboardDateRange.js");
+const { actualBookingEntry, currentYardUtilization, historicalYardUtilization } = require("../utils/dashboardOccupancy.js");
+const InventoryContainer_js_1 = __importDefault(require("../models/InventoryContainer.js"));
 const CURRENT_INVENTORY_STATUSES = [
     "gate_in_approved",
     "stored_in_assigned_area",
@@ -23,15 +21,6 @@ const CURRENT_INVENTORY_STATUSES = [
     "gate_out_approved",
     "gate_out_reversal_requested",
 ];
-const MANILA_OFFSET_MS = 8 * 60 * 60 * 1000;
-const emptySizeCounts = () => ({ 20: 0, 40: 0, total: 0 });
-const addContainer = (bucket, size) => {
-    const normalizedSize = [20, 40].includes(Number(size)) ? Number(size) : 20;
-    bucket[normalizedSize] += 1;
-    bucket.total += 1;
-};
-const getTeu = (size) => Number(size) === 40 ? 2 : 1;
-const getFeu = (size) => Number(size) === 20 ? 0.5 : 1;
 const roundMoney = (value) => Math.round((Number(value) || 0) * 100) / 100;
 const getReleaseRevenue = (report = {}) => {
     const storedPaidTotal = Number(report.totalPaidAmount) || 0;
@@ -49,117 +38,7 @@ const getReleaseRevenue = (report = {}) => {
     return roundMoney(report.revenueTotal);
 };
 const normalizeRateType = (value) => String(value || "").toLowerCase() === "international" ? "international" : "local";
-const normalizeKey = (value) => String(value || "all").trim().toLowerCase();
-const buildDateQuery = (startDate, endDate) => {
-    const dateQuery = {};
-    const parseParts = (value) => {
-        const [year, month, day] = String(value || "").slice(0, 10).split("-").map(Number);
-        return year && month && day ? { year, month: month - 1, day } : null;
-    };
-    const startParts = parseParts(startDate);
-    if (startParts) {
-        dateQuery.$gte = toUtcFromManilaParts(startParts.year, startParts.month, startParts.day);
-    }
-    const endParts = parseParts(endDate);
-    if (endParts) {
-        dateQuery.$lte = toUtcFromManilaParts(endParts.year, endParts.month, endParts.day, 23, 59, 59, 999);
-    }
-    return Object.keys(dateQuery).length ? dateQuery : null;
-};
-const toUtcFromManilaParts = (year, month, day, hour = 0, minute = 0, second = 0, millisecond = 0) => {
-    return new Date(Date.UTC(year, month, day, hour, minute, second, millisecond) - MANILA_OFFSET_MS);
-};
-const getDashboardRange = (periodValue = "daily", now = new Date()) => {
-    const period = ["daily", "weekly", "monthly", "yearly"].includes(String(periodValue)) ? String(periodValue) : "daily";
-    const manilaNow = new Date(now.getTime() + MANILA_OFFSET_MS);
-    const year = manilaNow.getUTCFullYear();
-    const month = manilaNow.getUTCMonth();
-    const day = manilaNow.getUTCDate();
-    let start;
-    if (period === "yearly") {
-        start = toUtcFromManilaParts(year, 0, 1);
-    }
-    else if (period === "monthly") {
-        start = toUtcFromManilaParts(year, month, 1);
-    }
-    else if (period === "weekly") {
-        const weekday = manilaNow.getUTCDay();
-        const daysSinceMonday = weekday === 0 ? 6 : weekday - 1;
-        start = toUtcFromManilaParts(year, month, day - daysSinceMonday);
-    }
-    else {
-        start = toUtcFromManilaParts(year, month, day);
-    }
-    return { period, start, end: now };
-};
-const getManilaParts = (date) => {
-    const manilaDate = new Date(date.getTime() + MANILA_OFFSET_MS);
-    return {
-        year: manilaDate.getUTCFullYear(),
-        month: manilaDate.getUTCMonth(),
-        day: manilaDate.getUTCDate(),
-        hour: manilaDate.getUTCHours(),
-    };
-};
-const formatBucketLabel = (date, options) => new Intl.DateTimeFormat("en-US", {
-    timeZone: "Asia/Manila",
-    ...options,
-}).format(date);
-const getDashboardBuckets = (range) => {
-    const buckets = [];
-    const nowParts = getManilaParts(range.end);
-    const startParts = getManilaParts(range.start);
-    if (range.period === "daily") {
-        for (let hour = 0; hour <= nowParts.hour; hour += 1) {
-            const start = toUtcFromManilaParts(nowParts.year, nowParts.month, nowParts.day, hour);
-            const naturalEnd = toUtcFromManilaParts(nowParts.year, nowParts.month, nowParts.day, hour, 59, 59, 999);
-            const end = naturalEnd > range.end ? range.end : naturalEnd;
-            buckets.push({
-                key: `${nowParts.year}-${nowParts.month + 1}-${nowParts.day}-${hour}`,
-                label: formatBucketLabel(start, { hour: "numeric" }),
-                start,
-                end,
-            });
-        }
-        return { granularity: "hour", buckets };
-    }
-    if (range.period === "yearly") {
-        for (let month = 0; month <= nowParts.month; month += 1) {
-            const start = toUtcFromManilaParts(nowParts.year, month, 1);
-            const naturalEnd = toUtcFromManilaParts(nowParts.year, month + 1, 1, 0, 0, 0, 0);
-            const endOfMonth = new Date(naturalEnd.getTime() - 1);
-            const end = endOfMonth > range.end ? range.end : endOfMonth;
-            buckets.push({
-                key: `${nowParts.year}-${month + 1}`,
-                label: formatBucketLabel(start, { month: "short" }),
-                start,
-                end,
-            });
-        }
-        return { granularity: "month", buckets };
-    }
-    let cursor = toUtcFromManilaParts(startParts.year, startParts.month, startParts.day);
-    while (cursor <= range.end) {
-        const cursorParts = getManilaParts(cursor);
-        const nextDay = toUtcFromManilaParts(cursorParts.year, cursorParts.month, cursorParts.day + 1);
-        const naturalEnd = new Date(nextDay.getTime() - 1);
-        const end = naturalEnd > range.end ? range.end : naturalEnd;
-        buckets.push({
-            key: `${cursorParts.year}-${cursorParts.month + 1}-${cursorParts.day}`,
-            label: range.period === "weekly"
-                ? formatBucketLabel(cursor, { weekday: "short", day: "numeric" })
-                : formatBucketLabel(cursor, { month: "short", day: "numeric" }),
-            start: cursor,
-            end,
-        });
-        cursor = nextDay;
-    }
-    return { granularity: "day", buckets };
-};
-const getBookingEntryDate = (booking) => {
-    const value = booking.gateInApprovedAt || booking.storageStartDate || booking.storedAt || booking.inDate;
-    return value ? new Date(value) : null;
-};
+const getBookingEntryDate = (booking) => actualBookingEntry(booking).date;
 const getDashboardTrend = ({ range, bookings, releaseReports, totalYardCapacity }) => {
     const bucketConfig = getDashboardBuckets(range);
     const series = bucketConfig.buckets.map((bucket) => {
@@ -172,8 +51,6 @@ const getDashboardTrend = ({ range, bookings, releaseReports, totalYardCapacity 
             const releasedAt = booking.releasedAt ? new Date(booking.releasedAt) : null;
             if (entryAt && entryAt >= bucket.start && entryAt <= bucket.end)
                 containersReceived += 1;
-            if (entryAt && entryAt <= bucket.end && (!releasedAt || releasedAt > bucket.end))
-                occupiedSlots += getTeu(booking.containerSize);
         }
         for (const report of releaseReports) {
             const releasedAt = report.releasedAt ? new Date(report.releasedAt) : null;
@@ -240,161 +117,228 @@ const safeReleaseReport = (report) => {
         generatedAt: report.generatedAt,
     };
 };
+// Reports overview is computed across ALL matching MongoDB records. Only the
+// release-history table is paginated; overview and client ranking are never
+// derived from the current page.
+const getReportsOverview = async (req, res) => {
+    const filters = parseReportFilters(req.query);
+    const report = await getYardOverview(filters);
+    return res.json({ success: true, generatedAt: new Date(), filters, report });
+};
+exports.getReportsOverview = getReportsOverview;
+
+const fetchReleasePage = async (filters, pageArg, sizeArg) => {
+    const { releaseQuery } = buildReportQueries(filters);
+    const { page: requestedPage, pageSize } = parsePage(pageArg, sizeArg);
+    const totalItems = await ReleaseReport_js_1.default.countDocuments(releaseQuery);
+    const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+    const page = Math.min(requestedPage, totalPages);
+    const results = await ReleaseReport_js_1.default.find(releaseQuery)
+        .populate("client", "name companyName email")
+        .populate("booking", "paymentTransactions billingTotal")
+        .sort({ releasedAt: -1, generatedAt: -1, _id: -1 })
+        .skip((page - 1) * pageSize)
+        .limit(pageSize)
+        .lean();
+    return {
+        items: results.map(safeReleaseReport),
+        pagination: { page, pageSize, totalItems, totalPages },
+    };
+};
+
+const getReportsReleases = async (req, res) => {
+    const filters = parseReportFilters(req.query);
+    const pageResult = await fetchReleasePage(filters, req.query.page, req.query.pageSize);
+    return res.json({ success: true, filters, ...pageResult });
+};
+exports.getReportsReleases = getReportsReleases;
+
+// Backward-compatible endpoint for integrations still using yard-containers.
+// Its array is explicitly a page, never a disguised "all records" response.
 const getYardContainerReport = async (req, res) => {
-    const query = { status: { $in: ACTIVE_YARD_STATUSES } };
-    const loadStatus = normalizeKey(req.query.loadStatus);
-    const rateType = normalizeKey(req.query.rateType);
-    const recordSource = normalizeKey(req.query.recordSource);
-    if (req.query.clientId)
-        query.client = req.query.clientId;
-    if (["empty", "laden"].includes(loadStatus))
-        query.containerLoadStatus = loadStatus;
-    if (["local", "international"].includes(rateType))
-        query.rateType = rateType;
-    if (recordSource === "client_booking") {
-        query.$and = [
-            ...(query.$and || []),
-            { $or: [{ recordSource: "client_booking" }, { recordSource: { $exists: false } }, { recordSource: "" }] },
-        ];
-    }
-    else if (["admin_manual", "legacy_migration"].includes(recordSource)) {
-        query.recordSource = recordSource;
-    }
-    const dateQuery = buildDateQuery(req.query.startDate, req.query.endDate);
-    if (dateQuery) {
-        query.$or = [
-            { inDate: dateQuery },
-            { storageStartDate: dateQuery },
-            { assignedAt: dateQuery },
-            { createdAt: dateQuery },
-        ];
-    }
-    const releaseQuery = {};
-    if (req.query.clientId)
-        releaseQuery.client = req.query.clientId;
-    if (["empty", "laden"].includes(loadStatus))
-        releaseQuery.containerLoadStatus = loadStatus;
-    if (["local", "international"].includes(rateType))
-        releaseQuery.rateType = rateType;
-    if (recordSource === "client_booking") {
-        releaseQuery.$and = [
-            ...(releaseQuery.$and || []),
-            { $or: [{ recordSource: "client_booking" }, { recordSource: { $exists: false } }, { recordSource: "" }] },
-        ];
-    }
-    else if (["admin_manual", "legacy_migration"].includes(recordSource)) {
-        releaseQuery.recordSource = recordSource;
-    }
-    if (dateQuery)
-        releaseQuery.releasedAt = dateQuery;
-    const [bookings, releaseReports, clientUsers] = await Promise.all([
-        Booking_js_1.default.find(query)
-            .select("client containerSize containerLoadStatus rateType recordSource status assignedArea assignedBlock inDate storageStartDate assignedAt createdAt")
-            .populate("client", "name companyName email")
-            .lean(),
-        ReleaseReport_js_1.default.find(releaseQuery)
-            .populate("client", "name companyName email")
-            .populate("booking", "paymentTransactions billingTotal billingLineItems")
-            .sort({ releasedAt: -1, generatedAt: -1 })
-            .limit(1000)
-            .lean(),
-        User_js_1.default.find({ userType: "client" }).select("name companyName email").sort({ companyName: 1, name: 1 }).lean(),
+    const filters = parseReportFilters(req.query);
+    const [report, releases] = await Promise.all([
+        getYardOverview(filters), fetchReleasePage(filters, req.query.page, req.query.pageSize),
     ]);
-    const empty = emptySizeCounts();
-    const laden = emptySizeCounts();
-    const international = emptySizeCounts();
-    const local = emptySizeCounts();
-    let totalTeu = 0;
-    let totalFeu = 0;
-    let legacyContainers = 0;
-    const revenueByClient = new Map();
-    for (const booking of bookings) {
-        const size = Number(booking.containerSize) || 20;
-        const loadStatus = String(booking.containerLoadStatus || "laden").toLowerCase();
-        addContainer(loadStatus === "empty" ? empty : laden, size);
-        if (normalizeRateType(booking.rateType) === "international") addContainer(international, size);
-        else addContainer(local, size);
-        if (booking.recordSource === "legacy_migration") legacyContainers += 1;
-        totalTeu += getTeu(size);
-        totalFeu += getFeu(size);
-    }
-    for (const report of releaseReports) {
-        const clientId = report.client?._id ? String(report.client._id) : String(report.client || "");
-        if (!clientId)
-            continue;
-        const clientName = report.client?.companyName || report.client?.name || report.client?.email || "Unknown Client";
-        const current = revenueByClient.get(clientId) || { clientId, clientName, bookingCount: 0, subtotal: 0, vat: 0, revenue: 0 };
-        current.bookingCount += 1;
-        current.subtotal += Number(report.billingSubtotal) || 0;
-        current.vat += Number(report.vatAmount) || 0;
-        current.revenue += getReleaseRevenue(report);
-        revenueByClient.set(clientId, current);
-    }
-    const clientOptions = clientUsers.map((client) => ({
-        id: String(client._id),
-        name: client.companyName || client.name || client.email || "Unnamed Client",
-    }));
-    const clientRevenue = Array.from(revenueByClient.values()).map((item) => ({
-        ...item,
-        subtotal: roundMoney(item.subtotal),
-        vat: roundMoney(item.vat),
-        revenue: roundMoney(item.revenue),
-    })).sort((a, b) => b.revenue - a.revenue);
-    const totalRecordedRevenue = roundMoney(releaseReports.reduce((sum, item) => sum + getReleaseRevenue(item), 0));
     return res.json({
-        success: true,
-        generatedAt: new Date(),
-        filters: {
-            startDate: req.query.startDate || "",
-            endDate: req.query.endDate || "",
-            clientId: req.query.clientId || "",
-            recordSource: req.query.recordSource || "",
-        },
-        report: {
-            totalContainersInYard: bookings.length,
-            legacyContainers,
-            empty,
-            laden,
-            international,
-            local,
-            totalTeu: Math.round(totalTeu * 100) / 100,
-            totalFeu: Math.round(totalFeu * 100) / 100,
-            releasedContainers: releaseReports.length,
-            totalRecordedRevenue,
-            releaseReports: releaseReports.map(safeReleaseReport),
-            clientRevenue,
-            clientOptions,
-        },
+        success: true, generatedAt: new Date(), filters,
+        report: { ...report, releaseReports: releases.items, releasePagination: releases.pagination },
     });
 };
 exports.getYardContainerReport = getYardContainerReport;
+
+const reportTime = (value) => {
+    if (!value) return "";
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? "" : new Intl.DateTimeFormat("en-PH", {
+        timeZone: "Asia/Manila", dateStyle: "medium", timeStyle: "short",
+    }).format(date);
+};
+
+const overviewRows = (report) => [
+    ["Containers in Yard", report.totalContainersInYard],
+    ["Legacy Records", report.legacyContainers],
+    ["Empty Containers", report.empty.total],
+    ["Laden Containers", report.laden.total],
+    ["Local Containers", report.local.total],
+    ["International Containers", report.international.total],
+    ["Completed Releases", report.releasedContainers],
+    ["Recorded Revenue (PHP)", report.totalRecordedRevenue],
+];
+const breakdownRows = (report) => [
+    ...["empty", "laden", "local", "international"].flatMap((kind) => [
+        [kind, "20 FT", report[kind][20]], [kind, "40 FT", report[kind][40]],
+        [kind, "Total", report[kind].total],
+    ]),
+];
+
+const writeCsv = async (res, row) => {
+    if (res.destroyed || res.writableEnded) return false;
+    if (!res.write(csvLine(row))) {
+        await new Promise((resolve) => {
+            const finish = () => {
+                res.off("drain", finish);
+                res.off("close", finish);
+                resolve();
+            };
+            res.once("drain", finish);
+            res.once("close", finish);
+        });
+    }
+    return !res.destroyed && !res.writableEnded;
+};
+
+// CSV is streamed from a database cursor with the same filters as the table.
+// It does not use the table's page/limit or its in-memory rendered rows.
+const exportReportsCsv = async (req, res) => {
+    const filters = parseReportFilters(req.query);
+    const section = String(req.query.section || "all").toLowerCase();
+    if (!["all", "overview", "containers", "revenue", "releases", "capacity"].includes(section)) {
+        const error = new Error("Invalid report export section.");
+        error.statusCode = 400;
+        throw error;
+    }
+    const include = (name) => section === "all" || section === name;
+    // Complete the database query before sending headers so failures can still
+    // be reported as JSON API errors rather than incomplete CSV downloads.
+    const report = section === "releases" ? null : await getYardOverview(filters);
+    const { releaseQuery } = buildReportQueries(filters);
+    const now = new Date();
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="yard-report-${section}-${now.toISOString().slice(0, 10)}.csv"`);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const send = (row) => writeCsv(res, row);
+    try {
+        await send(["OneTrue Yard Container Report"]);
+        await send(["Generated (PH time)", reportTime(now)]);
+        await send(["Content", section]);
+        await send(["Date From", filters.startDate || "All"]);
+        await send(["Date To", filters.endDate || "All"]);
+        await send(["Client ID", filters.clientId || "All Clients"]);
+        await send(["Container Load", filters.loadStatus]);
+        await send(["Rate Classification", filters.rateType]);
+        await send(["Record Source", filters.recordSource]);
+        if (include("overview")) {
+            await send([]);
+            await send(["Overview Metric", "Total Across All Filtered Records"]);
+            for (const row of overviewRows(report)) await send(row);
+        }
+        if (include("containers")) {
+            await send([]);
+            await send(["Container Classification", "Size", "Count"]);
+            for (const row of breakdownRows(report)) await send(row);
+        }
+        if (include("capacity")) {
+            await send([]);
+            await send(["Capacity Equivalent", "Quantity"]);
+            await send(["TEU", report.totalTeu]);
+            await send(["FEU", report.totalFeu]);
+        }
+        if (include("revenue")) {
+            await send([]);
+            await send(["Client", "Completed Releases", "Subtotal (PHP)", "VAT (PHP)", "Revenue (PHP)"]);
+            for (const item of report.clientRevenue) {
+                if (!await send([item.clientName, item.bookingCount, item.subtotal, item.vat, item.revenue])) break;
+            }
+        }
+        if (include("releases") && !res.destroyed) {
+            await send([]);
+            await send(["Release Report", "Client", "Container", "Size (FT)", "Record Source", "Load Status", "Classification", "Released At (PH)", "Billing Days", "Gate-In Payment (PHP)", "Gate-Out Payment (PHP)", "Total Billing (PHP)", "Subtotal (PHP)", "VAT (PHP)", "Revenue (PHP)"]);
+            const cursor = ReleaseReport_js_1.default.find(releaseQuery)
+                .populate("client", "name companyName email")
+                .populate("booking", "paymentTransactions billingTotal")
+                .sort({ releasedAt: -1, generatedAt: -1, _id: -1 })
+                .lean().cursor({ batchSize: 100 });
+            try {
+                for await (const raw of cursor) {
+                    if (res.destroyed) break;
+                    const item = safeReleaseReport(raw);
+                    const written = await send([
+                        item.reportNumber, item.clientName, item.containerNumber, item.containerSize,
+                        item.recordSource, item.containerLoadStatus, item.rateType, reportTime(item.releasedAt),
+                        item.billingDays, item.gateInPaymentTotal, item.gateOutPaymentTotal,
+                        item.totalBillingAmount, item.billingSubtotal, item.vatAmount, item.revenueTotal,
+                    ]);
+                    if (!written) break;
+                }
+            } finally {
+                await cursor.close();
+            }
+        }
+        if (!res.destroyed) res.end();
+    } catch (error) {
+        if (res.headersSent) {
+            res.destroy(error);
+            return;
+        }
+        throw error;
+    }
+};
+exports.exportReportsCsv = exportReportsCsv;
+
 const getOperationsDashboard = async (req, res) => {
     const now = new Date();
-    const range = getDashboardRange(req.query.period, now);
-    const [dashboardBookings, periodReleaseReports, currentInventoryBookings, yardBlocks, recentAccounts, pendingClients, pendingBookings, gateOutRequests] = await Promise.all([
+    let range;
+    try {
+        range = getDashboardRange(req.query.period, now, req.query.startDate, req.query.endDate);
+    } catch (error) {
+        if (error instanceof RangeError) return res.status(400).json({ success: false, message: error.message });
+        throw error;
+    }
+    const [dashboardBookings, periodReleaseReports, currentInventoryBookings, currentLegacyInventory, yardBlocks, historicalInventory, recentAccounts, pendingClients, pendingBookings, gateOutRequests] = await Promise.all([
         Booking_js_1.default.find({
             $and: [
                 {
                     $or: [
                         { gateInApprovedAt: { $lte: range.end } },
-                        { storageStartDate: { $lte: range.end } },
                         { storedAt: { $lte: range.end } },
-                        { inDate: { $lte: range.end } },
+                        { recordSource: "legacy_migration", migrationDate: { $lte: range.end } },
+                        { recordSource: "legacy_migration", historicalGateInDateType: "exact", inDate: { $lte: range.end } },
+                        { releasedAt: { $gte: range.start, $lte: range.end } },
                     ],
                 },
                 { $or: [{ releasedAt: null }, { releasedAt: { $gt: range.start } }] },
             ],
-        }).select("containerSize gateInApprovedAt storageStartDate storedAt inDate releasedAt").lean(),
+        }).select("containerSize gateInApprovedAt storedAt inDate recordSource migrationDate historicalGateInDateType legacyRegisteredAt createdAt releasedAt status assignedBlock").lean(),
         ReleaseReport_js_1.default.find({ releasedAt: { $gte: range.start, $lte: range.end } })
-            .select("releasedAt revenueTotal totalPaidAmount gateInPaymentTotal gateOutPaymentTotal billingSubtotal vatAmount client booking")
+            .select("releasedAt gateInAt revenueTotal totalPaidAmount gateInPaymentTotal gateOutPaymentTotal billingSubtotal vatAmount client booking")
             .populate("client", "name companyName email")
             .populate("booking", "paymentTransactions")
             .sort({ releasedAt: 1 })
             .lean(),
         Booking_js_1.default.find({ status: { $in: CURRENT_INVENTORY_STATUSES } })
-            .select("containerNumber containerSize status rateType client outDate releasedAt gateOutGracePeriodMinutes")
+            .select("containerNumber containerSize status rateType client outDate releasedAt gateOutGracePeriodMinutes gateInApprovedAt storedAt assignedBlock")
             .lean(),
-        YardBlock_js_1.default.find({ status: { $in: ["active", "full"] } }).select("teuSlots occupiedSlots").lean(),
+        InventoryContainer_js_1.default.find({ status: { $ne: "released" } })
+            .select("status containerNumber containerSize rateType block storageStartDate createdAt").lean(),
+        YardBlock_js_1.default.find({ status: { $in: ["active", "full"] } }).select("teuSlots occupiedSlots containerSize status").lean(),
+        InventoryContainer_js_1.default.find({
+            $or: [
+                { storageStartDate: { $lte: range.end } },
+                { createdAt: { $lte: range.end } },
+            ],
+        }).select("containerSize block status storageStartDate createdAt").lean(),
         User_js_1.default.find().select("name email userType role status companyName createdAt").sort({ createdAt: -1 }).limit(10).lean(),
         User_js_1.default.countDocuments({ userType: "client", status: { $in: ["pending", "resubmitted"] } }),
         Booking_js_1.default.countDocuments({ status: "pending_admin_approval" }),
@@ -411,7 +355,8 @@ const getOperationsDashboard = async (req, res) => {
         const graceMinutes = Math.max(Number(booking.gateOutGracePeriodMinutes ?? defaultGraceMinutes) || 0, 0);
         return dashboardNow.getTime() > scheduledAt.getTime() + graceMinutes * 60 * 1000;
     }).length;
-    const localContainers = currentInventoryBookings.filter((booking) => normalizeRateType(booking.rateType) === "local").length;
+    const localContainers = [...currentInventoryBookings, ...currentLegacyInventory]
+        .filter((record) => normalizeRateType(record.rateType) === "local").length;
     const customerTotals = new Map();
     for (const report of periodReleaseReports) {
         const clientId = report.client?._id ? String(report.client._id) : String(report.client || "");
@@ -427,19 +372,63 @@ const getOperationsDashboard = async (req, res) => {
         customerTotals.set(clientId, current);
     }
     const topCustomer = Array.from(customerTotals.values()).sort((a, b) => b.revenue - a.revenue || b.transactionCount - a.transactionCount)[0] || null;
-    const totalYardCapacity = yardBlocks.reduce((sum, block) => sum + (Number(block.teuSlots) || 0), 0);
-    const occupiedYardCapacity = yardBlocks.reduce((sum, block) => sum + (Number(block.occupiedSlots) || 0), 0);
-    const availableYardCapacity = Math.max(totalYardCapacity - occupiedYardCapacity, 0);
-    const currentOccupancyRate = totalYardCapacity > 0 ? Math.round((occupiedYardCapacity / totalYardCapacity) * 10000) / 100 : 0;
+    const currentOccupancy = currentYardUtilization(yardBlocks);
+    const totalYardCapacity = currentOccupancy.capacity;
+    const occupiedYardCapacity = currentOccupancy.occupied;
+    const availableYardCapacity = currentOccupancy.available;
+    const currentOccupancyRate = currentOccupancy.rate;
+    // A completed booking without releasedAt needs its release report to avoid
+    // being counted forever. The report is unique per booking.
+    const missingReleaseIds = dashboardBookings
+        .filter((booking) => booking._id && !booking.releasedAt &&
+            booking.status === "completed_gate_out_done")
+        .map((booking) => booking._id);
+    const releaseHistory = missingReleaseIds.length
+        ? await ReleaseReport_js_1.default.find({ booking: { $in: missingReleaseIds } })
+            .select("booking releasedAt gateInAt storageStartDate").lean()
+        : [];
     const trend = getDashboardTrend({ range, bookings: dashboardBookings, releaseReports: periodReleaseReports, totalYardCapacity });
+    const occupancy = historicalYardUtilization({
+        range,
+        buckets: getDashboardBuckets(range).buckets,
+        bookings: dashboardBookings,
+        inventory: historicalInventory,
+        releaseReports: releaseHistory,
+        blocks: yardBlocks,
+    });
+    trend.series = trend.series.map((point, index) => ({ ...point,
+        occupiedSlots: occupancy.series[index]?.occupiedSlots ?? null,
+        occupancyRate: occupancy.series[index]?.occupancyRate ?? null,
+    }));
+    // Present a warning when an active booking has no verifiable Gate-In date.
+    // Such a booking cannot be placed accurately on the historical timeline.
+    const historicalBookingIds = new Set(dashboardBookings.map((record) => String(record._id || "")));
+    if (Math.abs(range.end.getTime() - now.getTime()) < 5000) {
+        for (const booking of currentInventoryBookings) {
+            if (!historicalBookingIds.has(String(booking._id || "")) &&
+                !actualBookingEntry(booking).date) {
+                occupancy.quality.missingGateInDates += 1;
+                occupancy.quality.reliability = "partial";
+            }
+        }
+    }
+    // Released records missing physical entry history cannot be reconstructed
+    // from a scheduled date, even if their release is recorded.
+    for (const report of periodReleaseReports) {
+        const bookingId = String(report.booking?._id || report.booking || "");
+        if (bookingId && !historicalBookingIds.has(bookingId) && !report.gateInAt) {
+            occupancy.quality.missingGateInDates += 1;
+            occupancy.quality.reliability = "partial";
+        }
+    }
+    trend.occupancyAverageRate = occupancy.averageOccupancyRate;
+    trend.occupancyQuality = occupancy.quality;
     const containersReceived = trend.series.reduce((sum, point) => sum + point.containersReceived, 0);
     const containersReleased = trend.series.reduce((sum, point) => sum + point.containersReleased, 0);
     const revenue = roundMoney(trend.series.reduce((sum, point) => sum + point.revenue, 0));
     const revenueSubtotal = roundMoney(periodReleaseReports.reduce((sum, report) => sum + (Number(report.billingSubtotal) || 0), 0));
     const revenueVat = roundMoney(periodReleaseReports.reduce((sum, report) => sum + (Number(report.vatAmount) || 0), 0));
-    const averageOccupancyRate = trend.series.length
-        ? Math.round((trend.series.reduce((sum, point) => sum + point.occupancyRate, 0) / trend.series.length) * 100) / 100
-        : 0;
+    const averageOccupancyRate = occupancy.averageOccupancyRate;
     return res.json({
         success: true,
         generatedAt: now,
@@ -449,7 +438,7 @@ const getOperationsDashboard = async (req, res) => {
         metrics: {
             containersReceived,
             containersReleased,
-            currentInventory: currentInventoryBookings.length,
+            currentInventory: currentInventoryBookings.length + currentLegacyInventory.length,
             localContainers,
             availableYardCapacity,
             totalYardCapacity,
@@ -457,6 +446,7 @@ const getOperationsDashboard = async (req, res) => {
             occupancyRate: averageOccupancyRate,
             averageOccupancyRate,
             currentOccupancyRate,
+            occupancyQuality: occupancy.quality,
             revenue,
             revenueSubtotal,
             revenueVat,

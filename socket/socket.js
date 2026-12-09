@@ -9,14 +9,22 @@ const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
 const User_js_1 = __importDefault(require("../models/User.js"));
 let ioInstance = null;
 const initSocket = (httpServer, allowedOrigins = []) => {
+    // Backward compatible with callers passing an origin array, while the
+    // Express server now supplies its shared credential-aware CORS options.
+    const corsOptions = Array.isArray(allowedOrigins)
+        ? { origin: allowedOrigins.length ? allowedOrigins : true, credentials: true }
+        : allowedOrigins;
     const io = new socket_io_1.Server(httpServer, {
         path: "/socket.io",
         serveClient: false,
         transports: ["websocket", "polling"],
         allowUpgrades: true,
-        cors: {
-            origin: allowedOrigins.length ? allowedOrigins : true,
-            credentials: true,
+        cors: corsOptions,
+        // CORS alone does not protect the WebSocket upgrade handshake.
+        allowRequest: (req, callback) => {
+            if (typeof corsOptions.origin === "function") return corsOptions.origin(req.headers.origin, (error, allowed) => callback(error?.message || null, Boolean(allowed)));
+            const origin = req.headers.origin;
+            callback(null, !origin || corsOptions.origin === true || (Array.isArray(corsOptions.origin) && corsOptions.origin.includes(origin)));
         },
     });
     // Socket handshakes and transport responses must never be cached by a
@@ -32,7 +40,7 @@ const initSocket = (httpServer, allowedOrigins = []) => {
             const token = socket.handshake.auth?.token;
             if (!token)
                 return next(new Error("Socket token is missing."));
-            const decoded = jsonwebtoken_1.default.verify(token, process.env.JWT_SECRET);
+            const decoded = jsonwebtoken_1.default.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
             const user = await User_js_1.default.findById(decoded.id);
             const canUseSocket = user
                 ? user.userType === "admin"

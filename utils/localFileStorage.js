@@ -3,6 +3,13 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const r2 = require("../config/r2.js");
+const { validKey, keyFromReference, urlForKey, mimeExtensions, dispositionForKey, contentTypeForKey } = require("./documentKeys.js");
+const storageDriver = () => {
+  const mode = process.env.DOCUMENT_STORAGE || (process.env.NODE_ENV === "production" ? "r2" : "local");
+  if (!["local", "r2"].includes(mode) || (process.env.NODE_ENV === "production" && mode !== "r2")) throw new Error("Production document storage must be R2.");
+  return mode;
+};
 
 // Always resolve the default documents directory from the server project root.
 // process.cwd() is unreliable in PM2, Hostinger, Passenger, systemd, and panel-based deployments.
@@ -27,22 +34,10 @@ const sanitizeSegment = (value, fallback = "client") => {
   return cleaned || fallback;
 };
 
-const sanitizeExtension = (originalName = "", mimeType = "") => {
-  const originalExtension = path.extname(String(originalName)).toLowerCase();
-  if (/^\.[a-z0-9]{1,10}$/.test(originalExtension)) {
-    return originalExtension;
-  }
-
-  const mimeExtensions = {
-    "application/pdf": ".pdf",
-    "image/jpeg": ".jpg",
-    "image/png": ".png",
-    "image/webp": ".webp",
-    "application/msword": ".doc",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-  };
-
-  return mimeExtensions[mimeType] || "";
+const sanitizeExtension = (_name, mimeType) => {
+  const ext = mimeExtensions[mimeType];
+  if (!ext) throw Object.assign(new Error("Unsupported document type."), { status: 400 });
+  return ext;
 };
 
 const ensureDocumentsRoot = async () => {
@@ -57,21 +52,13 @@ const ensureDocumentsRoot = async () => {
   return DOCUMENTS_ROOT;
 };
 
+const initializeStorage = async () => storageDriver() === "r2" ? r2.health() : ensureDocumentsRoot();
 const getDocumentsStorageStatus = async () => {
   try {
-    await ensureDocumentsRoot();
-    return {
-      ready: true,
-      directoryName: path.basename(DOCUMENTS_ROOT),
-      configuredByEnvironment: Boolean(configuredDocumentsDir),
-    };
-  } catch (error) {
-    return {
-      ready: false,
-      directoryName: path.basename(DOCUMENTS_ROOT),
-      configuredByEnvironment: Boolean(configuredDocumentsDir),
-      error: error.message,
-    };
+    await initializeStorage();
+    return { ready: true, driver: storageDriver() };
+  } catch {
+    return { ready: false, driver: process.env.NODE_ENV === "production" ? "r2" : (process.env.DOCUMENT_STORAGE || "local") };
   }
 };
 
@@ -101,13 +88,8 @@ const saveUploadedFile = async ({
     throw new Error("Uploaded file buffer is missing.");
   }
 
-  await ensureDocumentsRoot();
-
+  const driver = storageDriver();
   const clientFolder = getClientFolderName(clientId || clientName);
-  const destinationFolder = path.join(DOCUMENTS_ROOT, clientFolder);
-  await fs.promises.mkdir(destinationFolder, { recursive: true });
-  await fs.promises.access(destinationFolder, fs.constants.W_OK);
-
   const extension = sanitizeExtension(file.originalname, file.mimetype);
   const originalBase = sanitizeSegment(
     path.basename(
@@ -116,86 +98,47 @@ const saveUploadedFile = async ({
     ),
     "file",
   ).slice(0, 50);
-  const safeCategory = sanitizeSegment(category, "document");
-  const safePrefix = sanitizeSegment(prefix, "file");
-  const uniqueId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  const safeCategory = sanitizeSegment(category, "document").slice(0, 65);
+  const safePrefix = sanitizeSegment(prefix, "file").slice(0, 50);
+  const uniqueId = `${Date.now()}-${crypto.randomBytes(12).toString("hex")}`;
   const storedFileName = `${safeCategory}-${safePrefix}-${uniqueId}-${originalBase}${extension}`;
-  const absolutePath = path.join(destinationFolder, storedFileName);
-
-  await fs.promises.writeFile(absolutePath, file.buffer, { flag: "wx" });
-
-  // Verify the file was physically written before storing its reference in MongoDB.
-  const writtenFile = await fs.promises.stat(absolutePath);
-  if (!writtenFile.isFile() || writtenFile.size !== file.buffer.length) {
-    await fs.promises.unlink(absolutePath).catch(() => undefined);
-    throw new Error("The uploaded document could not be verified after saving.");
-  }
-
   const publicId = `${clientFolder}/${storedFileName}`;
-  const url = `/documents/${publicId
-    .split("/")
-    .map((segment) => encodeURIComponent(segment))
-    .join("/")}`;
-
-  if (String(process.env.LOG_FILE_UPLOADS || "").toLowerCase() === "true") {
-    console.log(`[documents] Saved ${file.originalname || storedFileName} -> ${absolutePath}`);
-  }
-
-  return {
-    url,
-    secureUrl: url,
-    publicId,
-    resourceType: "local",
-    absolutePath,
-    storedFileName,
-    sizeBytes: writtenFile.size,
-  };
-};
-
-const resolveStoredFilePath = (publicIdOrUrl) => {
-  if (!publicIdOrUrl) return null;
-
-  let relativePath = String(publicIdOrUrl).trim();
-
-  try {
-    if (/^https?:\/\//i.test(relativePath)) {
-      relativePath = new URL(relativePath).pathname;
+  if (!validKey(publicId)) throw new Error("Invalid generated object key.");
+  const url = urlForKey(publicId);
+  let absolutePath;
+  if (driver === "r2") {
+    await r2.putObject(publicId, file.buffer, file.mimetype, dispositionForKey(publicId, file.mimetype));
+  } else {
+    await ensureDocumentsRoot();
+    const destinationFolder = path.join(DOCUMENTS_ROOT, clientFolder);
+    await fs.promises.mkdir(destinationFolder, { recursive: true });
+    absolutePath = path.join(destinationFolder, storedFileName);
+    await fs.promises.writeFile(absolutePath, file.buffer, { flag: "wx", mode: 0o600 });
+    const written = await fs.promises.stat(absolutePath);
+    if (!written.isFile() || written.size !== file.buffer.length) {
+      await fs.promises.unlink(absolutePath).catch(() => undefined);
+      throw new Error("The uploaded document could not be verified after saving.");
     }
-
-    relativePath = decodeURIComponent(relativePath);
-  } catch {
-    return null;
   }
-
-  relativePath = relativePath
-    .replace(/^\/+documents\/+/, "")
-    .replace(/^\/+/, "");
-
-  const absolutePath = path.resolve(DOCUMENTS_ROOT, relativePath);
-  const rootWithSeparator = `${DOCUMENTS_ROOT}${path.sep}`;
-
-  if (absolutePath !== DOCUMENTS_ROOT && !absolutePath.startsWith(rootWithSeparator)) {
-    return null;
-  }
-
-  return absolutePath;
+  return { url, secureUrl: url, publicId, resourceType: driver, absolutePath, storedFileName, sizeBytes: file.buffer.length };
 };
 
-const deleteLocalFile = async (publicIdOrUrl) => {
-  const filePath = resolveStoredFilePath(publicIdOrUrl);
-  if (!filePath) return false;
-
-  try {
-    await fs.promises.unlink(filePath);
-    return true;
-  } catch (error) {
-    if (error?.code === "ENOENT") return false;
-    throw error;
-  }
+const resolveStoredFilePath = (reference) => {
+  const key = keyFromReference(reference);
+  return key ? path.join(DOCUMENTS_ROOT, key) : null;
+};
+const deleteLocalFile = async (reference) => {
+  const key = keyFromReference(reference);
+  if (!key) return false;
+  if (storageDriver() === "r2") { await r2.deleteObject(key); return true; }
+  try { await fs.promises.unlink(resolveStoredFilePath(key)); return true; }
+  catch (error) { if (error?.code === "ENOENT") return false; throw error; }
 };
 
 module.exports = {
   SERVER_ROOT,
+  storageDriver,
+  initializeStorage,
   DOCUMENTS_ROOT,
   sanitizeSegment,
   ensureDocumentsRoot,

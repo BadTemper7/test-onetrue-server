@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.sendTestEmail = exports.changePassword = exports.resetPassword = exports.forgotPassword = exports.resubmitRejectedClient = exports.verifyClientRegistrationOtp = exports.resendClientRegistrationOtp = exports.requestClientRegistrationOtp = exports.me = exports.login = exports.safeUser = void 0;
+exports.checkRegistrationEmailAvailability = exports.submitClientManualRegistration = exports.sendTestEmail = exports.changePassword = exports.resetPassword = exports.forgotPassword = exports.resubmitRejectedClient = exports.verifyClientRegistrationOtp = exports.resendClientRegistrationOtp = exports.requestClientRegistrationOtp = exports.me = exports.login = exports.safeUser = void 0;
 const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const mongoose_1 = __importDefault(require("mongoose"));
 const User_js_1 = __importDefault(require("../models/User.js"));
@@ -11,6 +11,8 @@ const AuditLog_js_1 = __importDefault(require("../models/AuditLog.js"));
 const PendingClient_js_1 = __importDefault(require("../models/PendingClient.js"));
 const localFileStorage_js_1 = require("../utils/localFileStorage.js");
 const mailer_js_1 = require("../config/mailer.js");
+const registrationEmailLimit_js_1 = require("../utils/registrationEmailLimit.js");
+const emailHistory = require("../utils/registrationEmailHistory.js");
 const generateOtp_js_1 = require("../utils/generateOtp.js");
 const jwt_js_1 = require("../utils/jwt.js");
 const emailTemplates_js_1 = require("../utils/emailTemplates.js");
@@ -26,6 +28,39 @@ const documentLabels = {
     otherDocument: "Other Document",
 };
 const requiredDocumentFields = ["businessPermit", "birCertificate", "validId"];
+const getRegistrationValidationError = (req) => {
+    const { companyName, companyAddress, companyType, phoneNumber, representativeFirstName,
+        representativeLastName, representativePosition, email, password, confirmPassword,
+        termsAccepted, privacyAccepted, representativeAuthorityConfirmed } = req.body || {};
+    if ([companyName, companyAddress, companyType, phoneNumber, representativeFirstName,
+        representativeLastName, representativePosition, email, password, confirmPassword]
+        .some((value) => !String(value || "").trim())) {
+        return "Please complete all required fields.";
+    }
+    if (password !== confirmPassword) return "Password and confirm password do not match.";
+    if (String(password).length < 8) return "Password must be at least 8 characters.";
+    if (!isAffirmativeConsent(termsAccepted) || !isAffirmativeConsent(privacyAccepted) ||
+        !isAffirmativeConsent(representativeAuthorityConfirmed)) {
+        return "You must accept the Terms and Conditions, consent to the Privacy Policy, and confirm your authority to register the company.";
+    }
+    const missing = requiredDocumentFields.filter((name) => !req.files?.[name]?.[0]);
+    if (missing.length) return `Missing required documents: ${missing.map((name) => documentLabels[name]).join(", ")}.`;
+    if (typeof email !== "string" || !/^[^\s@,<>]+@[^\s@,<>]+\.[^\s@,<>]+$/.test(email.trim())) {
+        return "Please provide a valid email address.";
+    }
+    return null;
+};
+const getRegistrationLegalConsent = (req) => ({
+    termsAccepted: true,
+    privacyAccepted: true,
+    representativeAuthorityConfirmed: true,
+    termsVersion: legalPolicies_js_1.TERMS_VERSION,
+    privacyPolicyVersion: legalPolicies_js_1.PRIVACY_POLICY_VERSION,
+    acceptedAt: new Date(),
+    ipAddress: getRequestIpAddress(req),
+    userAgent: String(req.headers?.["user-agent"] || "").slice(0, 500),
+});
+
 const isAffirmativeConsent = (value) => ["true", "1", "yes", "on"].includes(String(value || "").trim().toLowerCase());
 const getRequestIpAddress = (req) => {
     const forwarded = String(req.headers?.["x-forwarded-for"] || "").split(",")[0].trim();
@@ -39,12 +74,22 @@ const getOtpExpiryDate = () => {
     const minutes = Number(process.env.EMAIL_OTP_EXPIRES_MINUTES || 10);
     return new Date(Date.now() + minutes * 60 * 1000);
 };
-const canResendOtp = (lastSentAt) => {
-    if (!lastSentAt)
-        return true;
+const otpResendWaitSeconds = (lastSentAt) => {
+    if (!lastSentAt) return 0;
     const resendSeconds = Number(process.env.EMAIL_OTP_RESEND_SECONDS || 60);
-    const diffMs = Date.now() - new Date(lastSentAt).getTime();
-    return diffMs >= resendSeconds * 1000;
+    const elapsed = Date.now() - new Date(lastSentAt).getTime();
+    return Math.max(0, Math.ceil((resendSeconds * 1000 - elapsed) / 1000));
+};
+const canResendOtp = (lastSentAt) => otpResendWaitSeconds(lastSentAt) === 0;
+const replyOtpResendCooldown = (res, lastSentAt) => {
+    const retryAfterSeconds = otpResendWaitSeconds(lastSentAt) || 1;
+    res.set("Retry-After", String(retryAfterSeconds));
+    return res.status(429).json({
+        success: false,
+        code: "REGISTRATION_OTP_RESEND_COOLDOWN",
+        retryAfterSeconds,
+        message: `An OTP was recently requested. Please wait ${retryAfterSeconds} seconds or use the code you already received.`,
+    });
 };
 const getRepresentativeName = (user) => {
     const parts = [user.representativeFirstName, user.representativeMiddleName, user.representativeLastName]
@@ -82,6 +127,8 @@ const safeUser = (user) => {
         resubmittedAt: user.resubmittedAt,
         status: user.status,
         isEmailVerified: user.isEmailVerified,
+        registrationMethod: user.registrationMethod || "email_otp",
+        manualVerifiedAt: user.manualVerifiedAt || null,
         legalConsent: user.legalConsent ? {
             termsAccepted: Boolean(user.legalConsent.termsAccepted),
             privacyAccepted: Boolean(user.legalConsent.privacyAccepted),
@@ -97,19 +144,21 @@ const safeUser = (user) => {
     };
 };
 exports.safeUser = safeUser;
+const { timeRegistrationStage } = require("../utils/registrationTiming.js");
+
 const uploadRegistrationDocuments = async ({ files, clientId }) => {
-    const uploadedDocs = [];
-    for (const fieldName of Object.keys(documentLabels)) {
-        const file = files?.[fieldName]?.[0];
-        if (!file)
-            continue;
+    // A registration can include five documents. Writing them concurrently
+    // avoids serial filesystem delays during the OTP request.
+    const fields = Object.keys(documentLabels).filter((fieldName) => files?.[fieldName]?.[0]);
+    const results = await Promise.allSettled(fields.map(async (fieldName) => {
+        const file = files[fieldName][0];
         const result = await (0, localFileStorage_js_1.saveUploadedFile)({
             file,
             clientId,
             category: "registration",
             prefix: fieldName,
         });
-        uploadedDocs.push({
+        return {
             type: fieldName,
             label: documentLabels[fieldName],
             fileName: file.originalname,
@@ -120,101 +169,201 @@ const uploadRegistrationDocuments = async ({ files, clientId }) => {
             mimeType: file.mimetype,
             sizeBytes: file.size,
             uploadedAt: new Date(),
+        };
+    }));
+
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed) {
+        // Do not leave partial documents behind when one write fails.
+        await Promise.all(results.filter((result) => result.status === "fulfilled")
+            .map((result) => (0, localFileStorage_js_1.deleteLocalFile)(result.value.publicId)
+                .catch(() => undefined)));
+        throw failed.reason;
+    }
+    return results.map((result) => result.value);
+};
+exports.uploadRegistrationDocuments = uploadRegistrationDocuments;
+const login = async (req, res) => {
+    // Low-volume diagnostic only: no credentials, email, IP, or token logged.
+    // Requests taking >=1.5s identify whether lookup or bcrypt is the delay.
+    const started = process.hrtime.bigint();
+    let lookupMs = 0;
+    let verifyMs = 0;
+    try {
+        const { email, password, loginType } = req.body;
+        if (!email || !password) {
+            return res.status(400).json({ success: false, message: "Email and password are required." });
+        }
+        const lookupStart = process.hrtime.bigint();
+        const user = await User_js_1.default.findOne({ email: email.toLowerCase() }).select("+password");
+        lookupMs = Math.round(Number(process.hrtime.bigint() - lookupStart) / 1e6);
+        if (!user) {
+            return res.status(401).json({ success: false, message: "Invalid email or password." });
+        }
+        if (loginType === "admin" && user.userType !== "admin") {
+            return res.status(403).json({ success: false, message: "This login page is for admin accounts only." });
+        }
+        if (loginType === "client" && user.userType !== "client") {
+            return res.status(403).json({ success: false, message: "This login page is for client accounts only." });
+        }
+        const clientLoginAllowedStatuses = ["active", "verified", "pending", "resubmitted", "rejected"];
+        const canLogin = user.userType === "admin" ? user.status === "active" : clientLoginAllowedStatuses.includes(user.status);
+        if (!canLogin) {
+            return res.status(403).json({ success: false, message: `Your account is ${user.status}.` });
+        }
+        const verifyStart = process.hrtime.bigint();
+        const isMatch = await user.matchPassword(password);
+        verifyMs = Math.round(Number(process.hrtime.bigint() - verifyStart) / 1e6);
+        if (!isMatch) {
+            return res.status(401).json({ success: false, message: "Invalid email or password." });
+        }
+        const token = (0, jwt_js_1.generateToken)(user._id);
+        return res.json({
+            success: true,
+            message: "Login successful.",
+            token,
+            user: (0, exports.safeUser)(user),
         });
     }
-    return uploadedDocs;
-};
-const login = async (req, res) => {
-    const { email, password, loginType } = req.body;
-    if (!email || !password) {
-        return res.status(400).json({ success: false, message: "Email and password are required." });
+    finally {
+        const totalMs = Math.round(Number(process.hrtime.bigint() - started) / 1e6);
+        if (totalMs >= 1500) {
+            console.warn(`[auth] slow login requestId=${req.apiRequestId || "untracked"} lookupMs=${lookupMs} verifyMs=${verifyMs} totalMs=${totalMs}`);
+        }
     }
-    const user = await User_js_1.default.findOne({ email: email.toLowerCase() }).select("+password");
-    if (!user) {
-        return res.status(401).json({ success: false, message: "Invalid email or password." });
-    }
-    if (loginType === "admin" && user.userType !== "admin") {
-        return res.status(403).json({ success: false, message: "This login page is for admin accounts only." });
-    }
-    if (loginType === "client" && user.userType !== "client") {
-        return res.status(403).json({ success: false, message: "This login page is for client accounts only." });
-    }
-    const clientLoginAllowedStatuses = ["active", "verified", "pending", "resubmitted", "rejected"];
-    const canLogin = user.userType === "admin" ? user.status === "active" : clientLoginAllowedStatuses.includes(user.status);
-    if (!canLogin) {
-        return res.status(403).json({ success: false, message: `Your account is ${user.status}.` });
-    }
-    const isMatch = await user.matchPassword(password);
-    if (!isMatch) {
-        return res.status(401).json({ success: false, message: "Invalid email or password." });
-    }
-    const token = (0, jwt_js_1.generateToken)(user._id);
-    return res.json({
-        success: true,
-        message: "Login successful.",
-        token,
-        user: (0, exports.safeUser)(user),
-    });
 };
 exports.login = login;
 const me = async (req, res) => {
     return res.json({ success: true, user: (0, exports.safeUser)(req.user) });
 };
 exports.me = me;
+// A stalled SMTP connection must not leave the registration page waiting for
+// the provider indefinitely. We never retry an uncertain SMTP send automatically
+// (it might have been accepted before the connection failed).
+const handleRegistrationEmailFailure = (error, res, { recipient, flow } = {}) => {
+    emailHistory.recordEmailEventSafely({
+        eventType: emailHistory.classifySmtpFailure(error),
+        recipient, flow, errorCode: error?.code,
+    });
+    const code = String(error?.code || "SMTP_ERROR");
+    const safeCode = /^(E[A-Z_]{1,30}|SMTP_ERROR)$/.test(code) ? code : "SMTP_ERROR";
+    console.warn(`[registration] OTP SMTP send not confirmed code=${safeCode}`);
+    const retryAfterSeconds = Math.max(1, Number(process.env.EMAIL_OTP_RESEND_SECONDS || 60));
+    res.set("Retry-After", String(retryAfterSeconds));
+    return res.status(503).json({
+        success: false,
+        code: "REGISTRATION_OTP_DELIVERY_UNCONFIRMED",
+        message: "OTP delivery could not be confirmed. Check your inbox (including spam). If no code arrives, please wait and use Resend OTP.",
+        retryAfterSeconds,
+    });
+};
+
+// The shared slot is reserved only once documents are safely saved and the
+// request is ready to prepare an OTP. No email slot is consumed by a failed
+// document upload. Unknown SMTP outcomes still retain the slot for safety.
+const replyRegistrationEmailLimit = (res, error) => {
+    const retryAfterSeconds = Math.max(1, Number(error?.retryAfterSeconds) || 12);
+    res.set("Retry-After", String(retryAfterSeconds));
+    res.set("Cache-Control", "no-store");
+    return res.status(429).json({
+        success: false,
+        code: "REGISTRATION_EMAIL_LIMIT",
+        retryAfterSeconds,
+        manualReviewAvailable: true,
+        message: retryAfterSeconds >= 3600
+            ? "Registration email quota is temporarily full. You can submit for manual review now or try OTP later."
+            : `Registration email service is busy. Try sending an OTP again in ${retryAfterSeconds} seconds, or submit for manual review.`,
+    });
+};
+const checkRegistrationEmailAvailability = async (_req, res) => {
+    res.set("Cache-Control", "no-store");
+    const status = await (0, registrationEmailLimit_js_1.getRegistrationEmailStatus)();
+    if (!status.allowed) return replyRegistrationEmailLimit(res, status);
+    return res.json({ success: true, available: true });
+};
+exports.checkRegistrationEmailAvailability = checkRegistrationEmailAvailability;
+const allowRegistrationOtpEmail = async (res, { recipient, flow }) => {
+    try {
+        const token = await (0, registrationEmailLimit_js_1.reserveRegistrationEmailSlot)();
+        emailHistory.recordEmailEventSafely({ eventType: "reserved", flow, recipient });
+        return token;
+    } catch (error) {
+        if (error?.code !== "REGISTRATION_EMAIL_LIMIT") throw error;
+        emailHistory.recordEmailEventSafely({ eventType: "rate_limited", flow });
+        replyRegistrationEmailLimit(res, error);
+        return false;
+    }
+};
+// Fail closed if the shared DB cannot confirm the reservation is still safe.
+// Reconciliation can never release a slot after SMTP has started.
+const sendTrackedRegistrationOtp = async (req, res, { token, recipient, flow, otp, message }) => {
+    try {
+        await (0, registrationEmailLimit_js_1.startRegistrationEmailSend)({ token });
+    } catch (_error) {
+        await (0, registrationEmailLimit_js_1.releaseUnstartedRegistrationEmailSlot)({ token }).catch(() => undefined);
+        return res.status(503).json({
+            success: false,
+            code: "REGISTRATION_SLOT_UNAVAILABLE",
+            manualReviewAvailable: true,
+            message: "OTP sending is temporarily unavailable. Submit your registration for manual review instead.",
+        });
+    }
+    try {
+        await timeRegistrationStage(req, "smtpMs", () => (0, mailer_js_1.sendRegistrationOtpEmail)({
+            to: recipient,
+            html: (0, emailTemplates_js_1.otpEmailTemplate)({
+                title: "OTLI Client Registration", otp, message,
+            }),
+        }));
+    } catch (error) {
+        await (0, registrationEmailLimit_js_1.finishRegistrationEmailSend)({
+            token, outcome: emailHistory.classifySmtpFailure(error),
+        }).catch(() => undefined);
+        return handleRegistrationEmailFailure(error, res, { recipient, flow });
+    }
+    await (0, registrationEmailLimit_js_1.finishRegistrationEmailSend)({
+        token, outcome: "smtp_accepted",
+    }).catch(() => console.warn("[registration] Could not persist SMTP slot outcome."));
+    emailHistory.recordEmailEventSafely({ eventType: "smtp_accepted", flow, recipient });
+    return res.json({ success: true, message: flow === "resend_otp" ? "A new OTP has been sent to your email." : "OTP has been sent to your email." });
+};
 const requestClientRegistrationOtp = async (req, res) => {
     const { companyName, companyAddress, companyType, companyTypeOther, phoneNumber, representativeFirstName, representativeMiddleName, representativeLastName, representativePosition, email, password, confirmPassword, termsAccepted, privacyAccepted, representativeAuthorityConfirmed, } = req.body;
-    const requiredFields = [
-        companyName,
-        companyAddress,
-        companyType,
-        phoneNumber,
-        representativeFirstName,
-        representativeLastName,
-        representativePosition,
-        email,
-        password,
-        confirmPassword,
-    ];
-    if (requiredFields.some((value) => !String(value || "").trim())) {
-        return res.status(400).json({ success: false, message: "Please complete all required fields." });
-    }
-    if (password !== confirmPassword) {
-        return res.status(400).json({ success: false, message: "Password and confirm password do not match." });
-    }
-    if (!isAffirmativeConsent(termsAccepted) || !isAffirmativeConsent(privacyAccepted) || !isAffirmativeConsent(representativeAuthorityConfirmed)) {
-        return res.status(400).json({
-            success: false,
-            message: "You must accept the Terms and Conditions, consent to the Privacy Policy, and confirm your authority to register the company.",
-        });
-    }
-    const missingDocuments = requiredDocumentFields.filter((fieldName) => !req.files?.[fieldName]?.[0]);
-    if (missingDocuments.length) {
-        return res.status(400).json({
-            success: false,
-            message: `Missing required documents: ${missingDocuments.map((field) => documentLabels[field]).join(", ")}.`,
-        });
-    }
+    const validationError = getRegistrationValidationError(req);
+    if (validationError) return res.status(400).json({ success: false, message: validationError });
     const normalizedEmail = email.toLowerCase().trim();
-    const existingUser = await User_js_1.default.findOne({ email: normalizedEmail });
+    const existingUser = await timeRegistrationStage(req, "userLookupMs", () => User_js_1.default.findOne({ email: normalizedEmail }));
     if (existingUser) {
         return res.status(409).json({ success: false, message: "Email is already registered." });
     }
-    const existingPending = await PendingClient_js_1.default.findOne({ email: normalizedEmail }).select("+otpHash");
+    const existingPending = await timeRegistrationStage(req, "pendingLookupMs", () => PendingClient_js_1.default.findOne({ email: normalizedEmail }).select("+otpHash"));
     if (existingPending && !canResendOtp(existingPending.otpLastSentAt)) {
-        return res.status(429).json({
-            success: false,
-            message: `Please wait ${process.env.EMAIL_OTP_RESEND_SECONDS || 60} seconds before requesting another OTP.`,
-        });
+        return replyOtpResendCooldown(res, existingPending.otpLastSentAt);
     }
     const reservedClientId = existingPending?.clientId || new mongoose_1.default.Types.ObjectId();
-    const uploadedDocs = await uploadRegistrationDocuments({
+    const uploadedDocs = await timeRegistrationStage(req, "saveFilesMs", () => uploadRegistrationDocuments({
         files: req.files,
         clientId: reservedClientId,
-    });
-    const otp = (0, generateOtp_js_1.generateOtp)();
-    const otpHash = await (0, generateOtp_js_1.hashOtp)(otp);
-    const passwordHash = await bcryptjs_1.default.hash(password, 10);
-    await PendingClient_js_1.default.findOneAndUpdate({ email: normalizedEmail }, {
+    }));
+    let token;
+    try {
+        token = await timeRegistrationStage(req, "limitMs", () => allowRegistrationOtpEmail(res, { recipient: normalizedEmail, flow: "request_otp" }));
+    } catch (error) {
+        // On an unavailable limiter database, fail closed and do not strand
+        // registration documents saved just before the quota check.
+        await Promise.all(uploadedDocs.map((doc) => (0, localFileStorage_js_1.deleteLocalFile)(doc.publicId).catch(() => undefined)));
+        throw error;
+    }
+    if (!token) {
+        await Promise.all(uploadedDocs.map((doc) => (0, localFileStorage_js_1.deleteLocalFile)(doc.publicId).catch(() => undefined)));
+        return;
+    }
+    let otp;
+    try {
+        otp = (0, generateOtp_js_1.generateOtp)();
+        const otpHash = await (0, generateOtp_js_1.hashOtp)(otp);
+        const passwordHash = await timeRegistrationStage(req, "hashPasswordMs", () => bcryptjs_1.default.hash(password, 10));
+        await timeRegistrationStage(req, "savePendingMs", () => PendingClient_js_1.default.findOneAndUpdate({ email: normalizedEmail }, {
         clientId: reservedClientId,
         companyName,
         companyAddress,
@@ -229,37 +378,92 @@ const requestClientRegistrationOtp = async (req, res) => {
         email: normalizedEmail,
         password: passwordHash,
         documents: uploadedDocs,
-        legalConsent: {
-            termsAccepted: true,
-            privacyAccepted: true,
-            representativeAuthorityConfirmed: true,
-            termsVersion: legalPolicies_js_1.TERMS_VERSION,
-            privacyPolicyVersion: legalPolicies_js_1.PRIVACY_POLICY_VERSION,
-            acceptedAt: new Date(),
-            ipAddress: getRequestIpAddress(req),
-            userAgent: String(req.headers?.["user-agent"] || "").slice(0, 500),
-        },
+        legalConsent: getRegistrationLegalConsent(req),
         otpHash,
         otpExpiresAt: getOtpExpiryDate(),
         otpAttempts: 0,
         otpLastSentAt: new Date(),
-    }, { upsert: true, new: true, setDefaultsOnInsert: true });
-    await (0, mailer_js_1.sendEmail)({
-        to: normalizedEmail,
-        subject: "OTLI Client Registration OTP",
-        html: (0, emailTemplates_js_1.otpEmailTemplate)({
-            title: "OTLI Client Registration",
-            otp,
-            message: "Use this OTP to verify your email and submit your client registration.",
-        }),
+        }, { upsert: true, new: true, setDefaultsOnInsert: true }));
+    } catch (error) {
+        // SMTP has NOT started: restore the reserved slot, even after a DB or file failure.
+        await (0, registrationEmailLimit_js_1.releaseUnstartedRegistrationEmailSlot)({ token }).catch(() => undefined);
+        await Promise.all(uploadedDocs.map((doc) => (0, localFileStorage_js_1.deleteLocalFile)(doc.publicId).catch(() => undefined)));
+        throw error;
+    }
+    return sendTrackedRegistrationOtp(req, res, {
+        token, recipient: normalizedEmail, flow: "request_otp", otp,
+        message: "Use this OTP to verify your email and submit your client registration.",
     });
-    return res.json({ success: true, message: "OTP has been sent to your email." });
 };
 exports.requestClientRegistrationOtp = requestClientRegistrationOtp;
+// Fallback for genuine applicants when the configured SMTP quota has been
+// exhausted. No email is sent and email ownership is NOT marked verified.
+// Applicant remains pending until a human administrator reviews the documents.
+const submitClientManualRegistration = async (req, res) => {
+    const validationError = getRegistrationValidationError(req);
+    if (validationError) return res.status(400).json({ success: false, message: validationError });
+    const normalizedEmail = req.body.email.toLowerCase().trim();
+    if (await User_js_1.default.exists({ email: normalizedEmail })) {
+        return res.status(409).json({ success: false, message: "Email is already registered. Please sign in or contact support." });
+    }
+    const pending = await PendingClient_js_1.default.findOne({ email: normalizedEmail });
+    const clientId = pending?.clientId || new mongoose_1.default.Types.ObjectId();
+    const uploadedDocs = await uploadRegistrationDocuments({ files: req.files, clientId });
+    const { companyName, companyAddress, companyType, companyTypeOther, phoneNumber,
+        representativeFirstName, representativeMiddleName, representativeLastName,
+        representativePosition, password } = req.body;
+    let user;
+    try {
+        user = await User_js_1.default.create({
+            _id: clientId,
+            name: `${representativeFirstName} ${representativeLastName}`.trim(),
+            email: normalizedEmail,
+            password,
+            userType: "client",
+            role: "client",
+            registrationMethod: "manual_review",
+            companyName, companyAddress, companyType,
+            companyTypeOther: companyTypeOther || "",
+            companyMarket: "local",
+            phoneNumber, representativeFirstName,
+            representativeMiddleName: representativeMiddleName || "",
+            representativeLastName, representativePosition,
+            documents: uploadedDocs,
+            legalConsent: getRegistrationLegalConsent(req),
+            status: "pending",
+            isEmailVerified: false,
+        });
+    } catch (error) {
+        await Promise.all(uploadedDocs.map((doc) => (0, localFileStorage_js_1.deleteLocalFile)(doc.publicId).catch(() => undefined)));
+        if (error?.code === 11000) return res.status(409).json({ success: false, message: "Email is already registered." });
+        throw error;
+    }
+    if (pending) {
+        await PendingClient_js_1.default.deleteOne({ _id: pending._id }).catch(() => undefined);
+        const unusedFiles = (pending.documents || []).filter((old) => !uploadedDocs.some((doc) => doc.publicId === old.publicId));
+        await Promise.all(unusedFiles.map((doc) => (0, localFileStorage_js_1.deleteLocalFile)(doc.publicId).catch(() => undefined)));
+    }
+    const payload = (0, exports.safeUser)(user);
+    (0, socket_js_1.emitToAdmins)("client:registered", {
+        id: user._id, name: getRepresentativeName(user), email: user.email,
+        companyName: user.companyName, status: "pending", createdAt: user.createdAt,
+    });
+    const token = (0, jwt_js_1.generateToken)(user._id);
+    return res.status(201).json({
+        success: true,
+        message: "Registration submitted for manual review. No email OTP was sent. Your account cannot use booking services until an administrator verifies your details.",
+        token,
+        user: payload,
+    });
+};
+exports.submitClientManualRegistration = submitClientManualRegistration;
 const resendClientRegistrationOtp = async (req, res) => {
     const { email } = req.body;
     if (!email) {
         return res.status(400).json({ success: false, message: "Email is required." });
+    }
+    if (typeof email !== "string" || !/^[^\s@,<>]+@[^\s@,<>]+\.[^\s@,<>]+$/.test(email.trim())) {
+        return res.status(400).json({ success: false, message: "Please provide a valid email address." });
     }
     const normalizedEmail = email.toLowerCase().trim();
     const pending = await PendingClient_js_1.default.findOne({ email: normalizedEmail }).select("+otpHash");
@@ -273,27 +477,26 @@ const resendClientRegistrationOtp = async (req, res) => {
         });
     }
     if (!canResendOtp(pending.otpLastSentAt)) {
-        return res.status(429).json({
-            success: false,
-            message: `Please wait ${process.env.EMAIL_OTP_RESEND_SECONDS || 60} seconds before requesting another OTP.`,
-        });
+        return replyOtpResendCooldown(res, pending.otpLastSentAt);
     }
-    const otp = (0, generateOtp_js_1.generateOtp)();
-    pending.otpHash = await (0, generateOtp_js_1.hashOtp)(otp);
-    pending.otpExpiresAt = getOtpExpiryDate();
-    pending.otpAttempts = 0;
-    pending.otpLastSentAt = new Date();
-    await pending.save();
-    await (0, mailer_js_1.sendEmail)({
-        to: normalizedEmail,
-        subject: "OTLI Client Registration OTP",
-        html: (0, emailTemplates_js_1.otpEmailTemplate)({
-            title: "OTLI Client Registration",
-            otp,
-            message: "Use this new OTP to verify your email and submit your client registration.",
-        }),
+    const token = await timeRegistrationStage(req, "limitMs", () => allowRegistrationOtpEmail(res, { recipient: normalizedEmail, flow: "resend_otp" }));
+    if (!token) return;
+    let otp;
+    try {
+        otp = (0, generateOtp_js_1.generateOtp)();
+        pending.otpHash = await (0, generateOtp_js_1.hashOtp)(otp);
+        pending.otpExpiresAt = getOtpExpiryDate();
+        pending.otpAttempts = 0;
+        pending.otpLastSentAt = new Date();
+        await timeRegistrationStage(req, "savePendingMs", () => pending.save());
+    } catch (error) {
+        await (0, registrationEmailLimit_js_1.releaseUnstartedRegistrationEmailSlot)({ token }).catch(() => undefined);
+        throw error;
+    }
+    return sendTrackedRegistrationOtp(req, res, {
+        token, recipient: normalizedEmail, flow: "resend_otp", otp,
+        message: "Use this new OTP to verify your email and submit your client registration.",
     });
-    return res.json({ success: true, message: "A new OTP has been sent to your email." });
 };
 exports.resendClientRegistrationOtp = resendClientRegistrationOtp;
 const verifyClientRegistrationOtp = async (req, res) => {
@@ -347,6 +550,7 @@ const verifyClientRegistrationOtp = async (req, res) => {
         legalConsent: pending.legalConsent,
         status: defaultClientStatus,
         isEmailVerified: true,
+        registrationMethod: "email_otp",
     });
     await PendingClient_js_1.default.deleteOne({ _id: pending._id });
     (0, socket_js_1.emitToAdmins)("client:registered", {
@@ -369,71 +573,20 @@ const verifyClientRegistrationOtp = async (req, res) => {
     });
 };
 exports.verifyClientRegistrationOtp = verifyClientRegistrationOtp;
-const forgotPassword = async (req, res) => {
-    const { email } = req.body;
-    if (!email) {
-        return res.status(400).json({ success: false, message: "Email is required." });
-    }
-    const user = await User_js_1.default.findOne({ email: email.toLowerCase().trim() }).select("+passwordResetOtpHash");
-    if (!user) {
-        return res.json({ success: true, message: "If the email exists, an OTP will be sent." });
-    }
-    if (!canResendOtp(user.passwordResetLastSentAt)) {
-        return res.status(429).json({
-            success: false,
-            message: `Please wait ${process.env.EMAIL_OTP_RESEND_SECONDS || 60} seconds before requesting another OTP.`,
-        });
-    }
-    const otp = (0, generateOtp_js_1.generateOtp)();
-    user.passwordResetOtpHash = await (0, generateOtp_js_1.hashOtp)(otp);
-    user.passwordResetExpiresAt = getOtpExpiryDate();
-    user.passwordResetAttempts = 0;
-    user.passwordResetLastSentAt = new Date();
-    await user.save();
-    await (0, mailer_js_1.sendEmail)({
-        to: user.email,
-        subject: "OTLI Password Reset OTP",
-        html: (0, emailTemplates_js_1.otpEmailTemplate)({
-            title: "OTLI Password Reset",
-            otp,
-            message: "Use this OTP to reset your OTLI account password.",
-        }),
+// Account recovery by email is disabled to protect the single SMTP account.
+// Signed-in users can still change their passwords using /change-password.
+const forgotPassword = async (_req, res) => {
+    return res.status(410).json({
+        success: false,
+        message: "Email password reset is unavailable. Please contact an administrator for account recovery.",
     });
-    return res.json({ success: true, message: "If the email exists, an OTP will be sent." });
 };
 exports.forgotPassword = forgotPassword;
-const resetPassword = async (req, res) => {
-    const { email, otp, password, confirmPassword } = req.body;
-    if (!email || !otp || !password || !confirmPassword) {
-        return res.status(400).json({ success: false, message: "Email, OTP, password, and confirm password are required." });
-    }
-    if (password !== confirmPassword) {
-        return res.status(400).json({ success: false, message: "Password and confirm password do not match." });
-    }
-    const user = await User_js_1.default.findOne({ email: email.toLowerCase().trim() }).select("+password +passwordResetOtpHash");
-    if (!user || !user.passwordResetOtpHash) {
-        return res.status(400).json({ success: false, message: "Invalid password reset request." });
-    }
-    if (!user.passwordResetExpiresAt || user.passwordResetExpiresAt < new Date()) {
-        return res.status(400).json({ success: false, message: "OTP has expired. Please request a new one." });
-    }
-    const maxAttempts = Number(process.env.EMAIL_OTP_MAX_ATTEMPTS || 5);
-    if (user.passwordResetAttempts >= maxAttempts) {
-        return res.status(429).json({ success: false, message: "Too many incorrect attempts. Please request a new OTP." });
-    }
-    const isValidOtp = await (0, generateOtp_js_1.compareOtp)(otp, user.passwordResetOtpHash);
-    if (!isValidOtp) {
-        user.passwordResetAttempts += 1;
-        await user.save();
-        return res.status(400).json({ success: false, message: "Invalid OTP." });
-    }
-    user.password = password;
-    user.passwordResetOtpHash = "";
-    user.passwordResetExpiresAt = null;
-    user.passwordResetAttempts = 0;
-    user.passwordResetLastSentAt = null;
-    await user.save();
-    return res.json({ success: true, message: "Password has been reset successfully." });
+const resetPassword = async (_req, res) => {
+    return res.status(410).json({
+        success: false,
+        message: "Email password reset is unavailable. Please contact an administrator for account recovery.",
+    });
 };
 exports.resetPassword = resetPassword;
 const resubmitRejectedClient = async (req, res) => {
@@ -520,34 +673,10 @@ const changePassword = async (req, res) => {
     return res.json({ success: true, message: "Password changed successfully." });
 };
 exports.changePassword = changePassword;
-const sendTestEmail = async (req, res) => {
-    if (process.env.NODE_ENV !== "development") {
-        return res.status(403).json({
-            success: false,
-            message: "Test email endpoint is only available in development.",
-        });
-    }
-    const { email } = req.body;
-    if (!email) {
-        return res.status(400).json({ success: false, message: "Email is required." });
-    }
-    await (0, mailer_js_1.verifyMailer)();
-    const info = await (0, mailer_js_1.sendEmail)({
-        to: email.toLowerCase().trim(),
-        subject: "OTLI SMTP Test Email",
-        html: `
-      <div style="font-family:Arial,sans-serif;line-height:1.5;color:#111;">
-        <h2>OTLI SMTP Test</h2>
-        <p>If you received this email, Hostinger SMTP is working.</p>
-        <p>Sent at: ${new Date().toISOString()}</p>
-      </div>
-    `,
-        text: `OTLI SMTP Test. Sent at: ${new Date().toISOString()}`,
-    });
-    return res.json({
-        success: true,
-        message: "Test email was accepted by SMTP. Check Inbox, Spam, Promotions, or your Hostinger mail logs.",
-        emailDebug: info,
+const sendTestEmail = async (_req, res) => {
+    return res.status(410).json({
+        success: false,
+        message: "Test email sending is disabled. Only client registration OTP emails are allowed.",
     });
 };
 exports.sendTestEmail = sendTestEmail;
