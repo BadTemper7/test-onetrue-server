@@ -3962,6 +3962,7 @@ exports.getPublicBookingByNumber = getPublicBookingByNumber;
 const { bookingSummaryPipeline, normalizeBookingSummary } = require("../utils/adminMetrics.js");
 let bookingSummaryCache = { value: null, expires: 0, promise: null };
 const computeBookingSummary = ({ force = false } = {}) => {
+    if (require("../services/yardAccess.js").constrained()) return Booking_js_1.default.aggregate(bookingSummaryPipeline()).then(rows => normalizeBookingSummary(rows[0]));
     if (!force && bookingSummaryCache.value && bookingSummaryCache.expires > Date.now()) return Promise.resolve(bookingSummaryCache.value);
     if (bookingSummaryCache.promise) return bookingSummaryCache.promise;
     const promise = Booking_js_1.default.aggregate(bookingSummaryPipeline()).then((rows) => {

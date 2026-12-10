@@ -18,7 +18,7 @@ const STORED_LEGACY_STATUSES = [
 ];
 
 const buildStorageOccupancyPipeline = ({ areaField, blockField, statuses }) => [
-    { $match: { status: { $in: statuses } } },
+    { $match: { status: { $in: statuses }, storageMonitoringAssigned: { $ne: false } } },
     {
         $group: {
             _id: { area: `$${areaField}`, block: `$${blockField}` },

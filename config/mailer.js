@@ -53,7 +53,7 @@ const verifyMailer = async () => {
     return true;
 };
 exports.verifyMailer = verifyMailer;
-// Only registration verification is permitted to send through the OTLI SMTP account.
+// Registration verification and client password recovery share the same SMTP quota.
 // The controller reserves a shared MongoDB sending slot before creating a new OTP.
 const sendRegistrationOtpEmail = async ({ to, html, text }) => {
     const recipient = String(to || "").trim().toLowerCase();
@@ -83,3 +83,16 @@ const sendRegistrationOtpEmail = async ({ to, html, text }) => {
     return { acceptedByProvider: true };
 };
 exports.sendRegistrationOtpEmail = sendRegistrationOtpEmail;
+
+// Fixed-purpose message; only the recovery controller may call this after reserving quota.
+exports.sendPasswordResetOtpEmail = async ({ to, code }) => {
+    const recipient = String(to || "").trim().toLowerCase();
+    if (!/^[^\s@,<>]+@[^\s@,<>]+\.[^\s@,<>]+$/.test(recipient) || !/^\d{8}$/.test(code)) throw new Error("Invalid password reset message.");
+    const info = await getTransporter().sendMail({
+        from: getMailFrom(), to: recipient, subject: "OTLI Client Password Reset",
+        text: `Your OneTrue password reset verification code is ${code}. It expires in 10 minutes. Do not share this code. If you did not request a reset, ignore this email.`,
+        replyTo: process.env.MAIL_REPLY_TO || process.env.SMTP_USER,
+        envelope: { from: process.env.SMTP_USER, to: recipient },
+    });
+    if (!(info.accepted || []).some(address => String(address).toLowerCase() === recipient)) throw Object.assign(new Error("Password reset email was not accepted."), { code: "SMTP_REJECTED" });
+};

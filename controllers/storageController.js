@@ -8,10 +8,11 @@ const {
     STORED_BOOKING_STATUSES,
     STORED_LEGACY_STATUSES,
 } = require("../utils/storageOccupancy.js");
+const { membershipFilter } = require("../services/storageMembership.js");
 const { planStoragePage } = require("../utils/storagePagination.js");
 
 const BOOKING_FIELDS = [
-    "client", "recordSource", "bookingReference", "legacyRegistrationNumber",
+    "yard", "client", "recordSource", "bookingReference", "legacyRegistrationNumber",
     "containerNumber", "containerSize", "containerType", "containerLoadStatus",
     "rateType", "shippingLine", "bookingNumber", "blNumber", "status",
     "assignedArea", "assignedBlock", "assignedBay", "assignedRow", "assignedTier",
@@ -19,7 +20,7 @@ const BOOKING_FIELDS = [
     "outDate", "releasedAt", "gateOutGracePeriodMinutes", "updatedAt", "createdAt",
 ].join(" ");
 const LEGACY_FIELDS = [
-    "client", "containerNumber", "containerSize", "containerType", "containerStatus",
+    "yard", "client", "containerNumber", "containerSize", "containerType", "containerStatus",
     "rateType", "shippingLine", "bookingNumber", "blNumber", "customerName",
     "status", "area", "block", "bay", "row", "tier", "slotNumber",
     "storageStartDate", "updatedAt", "createdAt",
@@ -39,7 +40,7 @@ const safeBooking = (row) => {
     const pendingGateOut = ["gate_out_approved", "gate_out_reversal_requested"].includes(row.status) && !row.releasedAt;
     const isOverstaying = Boolean(pendingGateOut && overstayStart && Date.now() > overstayStart.getTime());
     return {
-        id: strId(row._id), source: "booking", recordSource: row.recordSource || "client_booking",
+        id: strId(row._id), yardId: strId(row.yard), source: "booking", recordSource: row.recordSource || "client_booking",
         bookingReference: row.bookingReference || row.legacyRegistrationNumber || "",
         clientName: client.companyName || client.name || "",
         containerNumber: row.containerNumber, containerSize: row.containerSize,
@@ -60,7 +61,7 @@ const safeBooking = (row) => {
     };
 };
 const safeLegacy = (row) => ({
-    id: strId(row._id), source: "pre_advice", recordSource: "pre_advice",
+    id: strId(row._id), yardId: strId(row.yard), source: "pre_advice", recordSource: "pre_advice",
     bookingReference: row.bookingNumber || "", clientName: row.client?.companyName || row.client?.name || row.customerName || "",
     containerNumber: row.containerNumber, containerSize: row.containerSize,
     containerType: row.containerType, containerLoadStatus: row.containerStatus,
@@ -96,9 +97,9 @@ const loadVisualization = async ({ areaId, source, requestedLimit, full = false 
     // Only the trusted selected-area route uses full=true. Legacy callers
     // remain bounded, so external flags cannot request an unlimited dump.
     const limit = full ? null : Math.min(Math.max(Math.floor(Number(requestedLimit)) || 5000, 1), 5000);
-    const bookingQuery = Booking.find({ assignedArea: areaId, status: { $in: STORED_BOOKING_STATUSES } })
+    const bookingQuery = Booking.find({ assignedArea: areaId, status: { $in: STORED_BOOKING_STATUSES }, storageMonitoringAssigned: { $ne: false } })
         .select(VIS_BOOKING_FIELDS).populate("client", "name companyName");
-    const legacyQuery = InventoryContainer.find({ area: areaId, status: { $in: STORED_LEGACY_STATUSES } })
+    const legacyQuery = InventoryContainer.find({ area: areaId, status: { $in: STORED_LEGACY_STATUSES }, storageMonitoringAssigned: { $ne: false } })
         .select(VIS_LEGACY_FIELDS).populate("client", "name companyName");
     if (limit !== null) {
         bookingQuery.limit(limit + 1);
@@ -116,14 +117,16 @@ const loadVisualization = async ({ areaId, source, requestedLimit, full = false 
 };
 
 const buildFilters = async (params) => {
-    const booking = { status: { $in: STORED_BOOKING_STATUSES } };
-    const legacy = { status: { $in: STORED_LEGACY_STATUSES } };
+    const available = params.membership === "available";
+    const booking = { $and: [membershipFilter("booking", available)] };
+    const legacy = { $and: [membershipFilter("legacy", available)] };
+    if (available) { booking.yard = { $ne: null }; legacy.yard = { $ne: null }; }
     if (params.areaId) { booking.assignedArea = params.areaId; legacy.area = params.areaId; }
     if (params.blockId) { booking.assignedBlock = params.blockId; legacy.block = params.blockId; }
     if (params.clientId && params.clientId !== "all") { booking.client = params.clientId; legacy.client = params.clientId; }
     if (params.status && params.status !== "all") {
-        booking.status = STORED_BOOKING_STATUSES.includes(params.status) ? params.status : { $in: [] };
-        legacy.status = STORED_LEGACY_STATUSES.includes(params.status) ? params.status : { $in: [] };
+        booking.status = params.status;
+        legacy.status = params.status;
     }
     const loadStatus = String(params.loadStatus || "").toLowerCase().replace(/^loaded$/, "laden");
     if (["empty", "laden"].includes(loadStatus)) { booking.containerLoadStatus = loadStatus; legacy.containerStatus = loadStatus; }

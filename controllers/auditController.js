@@ -5,7 +5,8 @@ const AuditLog_js_1 = require("../models/AuditLog.js");
 const listAuditLogs = async (req, res) => {
     const page = Math.max(Number(req.query.page) || 1, 1);
     const limit = Math.min(Math.max(Number(req.query.limit) || 25, 1), 100);
-    const query = {};
+    const scope = require("../services/yardAccess.js").yardFilter();
+    const query = { ...scope };
     if (req.query.module && req.query.module !== "all") query.module = req.query.module;
     if (req.query.action && req.query.action !== "all") query.action = req.query.action;
     if (req.query.search) {
@@ -15,7 +16,7 @@ const listAuditLogs = async (req, res) => {
     const [logs, total, modules] = await Promise.all([
         AuditLog_js_1.default.find(query).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
         AuditLog_js_1.default.countDocuments(query),
-        AuditLog_js_1.default.distinct("module"),
+        AuditLog_js_1.default.distinct("module", scope),
     ]);
     return res.json({
         success: true,

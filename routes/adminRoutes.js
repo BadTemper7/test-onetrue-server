@@ -28,7 +28,7 @@ const operationalExportController = require("../controllers/operationalExportCon
 const emailUsageController = require("../controllers/emailUsageController.js");
 const emailMonitoringController = require("../controllers/emailMonitoringController.js");
 const router = express_1.default.Router();
-router.use(authMiddleware_js_1.protect, authMiddleware_js_1.adminOnly);
+router.use(authMiddleware_js_1.protect, authMiddleware_js_1.adminOnly, require("../services/yardAccess.js").yardAccess);
 const realtimeController = require("../controllers/realtimeController.js");
 router.get("/realtime/revision", (0, asyncHandler_js_1.default)(realtimeController.getRealtimeRevision));
 const notificationController = require("../controllers/notificationController.js");
@@ -39,8 +39,10 @@ router.patch("/notifications/:id/read", (0, asyncHandler_js_1.default)(notificat
 router.use(auditMiddleware_js_1.auditAdminMutations);
 const yardMaster = require("../controllers/yardMasterController.js");
 router.get("/yards", (0, asyncHandler_js_1.default)(yardMaster.listYards));
-router.post("/yards", (0, authMiddleware_js_1.requirePermission)("yardSetup", "create"), (0, asyncHandler_js_1.default)(yardMaster.createYard));
+router.post("/yards", authMiddleware_js_1.superAdminOnly, (0, asyncHandler_js_1.default)(yardMaster.createYard));
 router.patch("/yards/:id", (0, authMiddleware_js_1.requirePermission)("yardSetup", "edit"), (0, asyncHandler_js_1.default)(yardMaster.updateYard));
+router.delete("/yards/:id", authMiddleware_js_1.superAdminOnly, (0, asyncHandler_js_1.default)(yardMaster.removeYard));
+router.post("/yards/:id/reassign-records", authMiddleware_js_1.superAdminOnly, (0, asyncHandler_js_1.default)(yardMaster.reassignYardRecords));
 
 router.get(
   "/audit-logs",
@@ -619,6 +621,8 @@ router.delete(
   (0, asyncHandler_js_1.default)(yardController_js_1.deleteYardBlock),
 );
 // Dedicated Storage Monitoring reads. Keep these ahead of generic Inventory routes.
+router.get("/storage-monitoring/available", (0, authMiddleware_js_1.requirePermission)("storageMonitoring", "edit"), (0, asyncHandler_js_1.default)(storageMonitoringController.listAvailableContainers));
+router.post("/storage-monitoring/bulk", (0, authMiddleware_js_1.requirePermission)("storageMonitoring", "edit"), (0, asyncHandler_js_1.default)(storageMonitoringController.bulkMembership));
 router.get(
   "/storage-monitoring/containers",
   (0, authMiddleware_js_1.requirePermission)("inventory", "view"),

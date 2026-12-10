@@ -110,6 +110,7 @@ const safeUser = (user) => {
         email: user.email,
         userType: user.userType,
         role,
+        assignedYards: (user.assignedYards || []).map(id => String(id._id || id)),
         companyName: user.companyName,
         companyAddress: user.companyAddress,
         companyType: user.companyType,
@@ -195,7 +196,7 @@ const login = async (req, res) => {
             return res.status(400).json({ success: false, message: "Email and password are required." });
         }
         const lookupStart = process.hrtime.bigint();
-        const user = await User_js_1.default.findOne({ email: email.toLowerCase() }).select("+password");
+        const user = await User_js_1.default.findOne({ email: email.toLowerCase() }).select("+password +tokenVersion");
         lookupMs = Math.round(Number(process.hrtime.bigint() - lookupStart) / 1e6);
         if (!user) {
             return res.status(401).json({ success: false, message: "Invalid email or password." });
@@ -217,7 +218,7 @@ const login = async (req, res) => {
         if (!isMatch) {
             return res.status(401).json({ success: false, message: "Invalid email or password." });
         }
-        const token = (0, jwt_js_1.generateToken)(user._id);
+        const token = (0, jwt_js_1.generateToken)(user._id, user.tokenVersion || 0);
         return res.json({
             success: true,
             message: "Login successful.",
@@ -448,7 +449,7 @@ const submitClientManualRegistration = async (req, res) => {
         id: user._id, name: getRepresentativeName(user), email: user.email,
         companyName: user.companyName, status: "pending", createdAt: user.createdAt,
     });
-    const token = (0, jwt_js_1.generateToken)(user._id);
+    const token = (0, jwt_js_1.generateToken)(user._id, user.tokenVersion || 0);
     return res.status(201).json({
         success: true,
         message: "Registration submitted for manual review. No email OTP was sent. Your account cannot use booking services until an administrator verifies your details.",
@@ -561,7 +562,7 @@ const verifyClientRegistrationOtp = async (req, res) => {
         status: user.status,
         createdAt: user.createdAt,
     });
-    const token = (0, jwt_js_1.generateToken)(user._id);
+    const token = (0, jwt_js_1.generateToken)(user._id, user.tokenVersion || 0);
     const isApprovedClient = ["active", "verified"].includes(user.status);
     return res.status(201).json({
         success: true,
@@ -573,21 +574,10 @@ const verifyClientRegistrationOtp = async (req, res) => {
     });
 };
 exports.verifyClientRegistrationOtp = verifyClientRegistrationOtp;
-// Account recovery by email is disabled to protect the single SMTP account.
-// Signed-in users can still change their passwords using /change-password.
-const forgotPassword = async (_req, res) => {
-    return res.status(410).json({
-        success: false,
-        message: "Email password reset is unavailable. Please contact an administrator for account recovery.",
-    });
-};
+// Client-only, rate-limited recovery using the existing shared SMTP budget.
+const forgotPassword = (...args) => require("../services/clientPasswordReset.js").forgotPassword(...args);
+const resetPassword = (...args) => require("../services/clientPasswordReset.js").resetPassword(...args);
 exports.forgotPassword = forgotPassword;
-const resetPassword = async (_req, res) => {
-    return res.status(410).json({
-        success: false,
-        message: "Email password reset is unavailable. Please contact an administrator for account recovery.",
-    });
-};
 exports.resetPassword = resetPassword;
 const resubmitRejectedClient = async (req, res) => {
     const user = await User_js_1.default.findById(req.user._id);
@@ -635,7 +625,7 @@ const changePassword = async (req, res) => {
     if (String(newPassword).length < 8) {
         return res.status(400).json({ success: false, message: "New password must be at least 8 characters." });
     }
-    const user = await User_js_1.default.findById(req.user._id).select("+password");
+    const user = await User_js_1.default.findById(req.user._id).select("+password +tokenVersion");
     if (!user) {
         return res.status(404).json({ success: false, message: "Account not found." });
     }

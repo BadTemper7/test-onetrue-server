@@ -13,8 +13,9 @@ const router = express_1.default.Router();
 router.post("/login", (0, asyncHandler_js_1.default)(authController_js_1.login));
 router.get("/me", authMiddleware_js_1.protect, (0, asyncHandler_js_1.default)(authController_js_1.me));
 router.patch("/change-password", authMiddleware_js_1.protect, (0, asyncHandler_js_1.default)(authController_js_1.changePassword));
-router.post("/forgot-password", (0, asyncHandler_js_1.default)(authController_js_1.forgotPassword));
-router.post("/reset-password", (0, asyncHandler_js_1.default)(authController_js_1.resetPassword));
+const resetLimiter = require("express-rate-limit").rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: "draft-7", legacyHeaders: false, message: { success: false, message: "Too many password recovery attempts. Please try again later." } });
+router.post("/forgot-password", resetLimiter, (0, asyncHandler_js_1.default)(authController_js_1.forgotPassword));
+router.post("/reset-password", resetLimiter, (0, asyncHandler_js_1.default)(authController_js_1.resetPassword));
 if (process.env.NODE_ENV !== "production") router.post("/email/test", authMiddleware_js_1.protect, authMiddleware_js_1.superAdminOnly, (0, asyncHandler_js_1.default)(authController_js_1.sendTestEmail));
 // Lightweight quota check before uploading documents; does not reserve a slot.
 router.get("/client/register/email-status", (0, asyncHandler_js_1.default)(authController_js_1.checkRegistrationEmailAvailability));

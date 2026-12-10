@@ -334,4 +334,7 @@ bookingSchema.pre("validate", function () {
     });
     this.weight = Math.max(Number(this.weight) || 0, 0);
 });
+bookingSchema.add({ unassignedFromYard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true } });
+bookingSchema.add({ storageMonitoringAssigned: { type: Boolean, default: null } });
+require("../services/yardAccess.js").applyYardAccess(bookingSchema);
 exports.default = mongoose_1.default.model("Booking", bookingSchema);

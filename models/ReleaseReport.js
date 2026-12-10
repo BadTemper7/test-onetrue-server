@@ -57,4 +57,6 @@ releaseReportSchema.pre("validate", function () {
     this.totalPaidAmount = Math.max(Number(this.totalPaidAmount) || 0, 0);
     this.revenueTotal = Math.max(Number(this.revenueTotal) || 0, 0);
 });
+releaseReportSchema.add({ unassignedFromYard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true } });
+require("../services/yardAccess.js").applyYardAccess(releaseReportSchema);
 exports.default = mongoose_1.default.model("ReleaseReport", releaseReportSchema);

@@ -11,7 +11,9 @@ const value = (key, fallback) => { const arg = process.argv.find((x) => x.starts
   await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 10000, autoIndex: false, autoCreate: false });
   try {
     const models = NAMES.map((name) => require(`../models/${name}.js`).default);
-    const yards = await Yard.find().lean();
+    const allYards = await Yard.find().lean();
+    if (allYards.some(y => y.removedAt)) throw new Error("Initial migration is not valid after yard removal. Use Yard Setup reassignment instead.");
+    const yards = allYards;
     const counts = await Promise.all(models.map((m) => m.countDocuments(unassignedYardQuery(m.modelName))));
     const provisionalCounts = await Promise.all(models.map((m) => { const query = provisionalYardQuery(m.modelName); return query ? m.countDocuments(query) : 0; }));
     console.log(`[yards] ${apply ? "APPLY" : "DRY RUN"}; existing yards=${yards.length}`);

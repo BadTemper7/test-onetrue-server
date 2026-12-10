@@ -49,4 +49,7 @@ inventoryContainerSchema.index({ containerNumber: 1, status: 1 });
 // Storage Monitoring: fast area/block-filtered paging and occupancy scans.
 inventoryContainerSchema.index({ area: 1, status: 1, createdAt: -1, _id: -1 });
 inventoryContainerSchema.index({ area: 1, block: 1, status: 1, createdAt: -1, _id: -1 });
+inventoryContainerSchema.add({ unassignedFromYard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true } });
+inventoryContainerSchema.add({ storageMonitoringAssigned: { type: Boolean, default: null } });
+require("../services/yardAccess.js").applyYardAccess(inventoryContainerSchema);
 exports.default = mongoose_1.default.model("InventoryContainer", inventoryContainerSchema);

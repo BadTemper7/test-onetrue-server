@@ -83,4 +83,6 @@ yardAreaSchema.pre("validate", function () {
     this.capacityTeu = Math.min(requestedCapacity, boxCount);
     this.sortOrder = Number(this.sortOrder) || 0;
 });
+yardAreaSchema.add({ unassignedFromYard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true } });
+require("../services/yardAccess.js").applyYardAccess(yardAreaSchema);
 exports.default = mongoose_1.default.model("YardArea", yardAreaSchema);

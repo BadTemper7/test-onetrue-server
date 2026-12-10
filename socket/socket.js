@@ -42,13 +42,13 @@ const initSocket = (httpServer, allowedOrigins = []) => {
             if (!token)
                 return next(new Error("Socket token is missing."));
             const decoded = jsonwebtoken_1.default.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
-            const user = await User_js_1.default.findById(decoded.id);
+            const user = await User_js_1.default.findById(decoded.id).select("+tokenVersion");
             const canUseSocket = user
                 ? user.userType === "admin"
                     ? user.status === "active"
                     : user.userType === "client" && ["active", "verified", "pending", "resubmitted", "rejected"].includes(user.status)
                 : false;
-            if (!canUseSocket) {
+            if (!canUseSocket || (decoded.tokenVersion || 0) !== (user.tokenVersion || 0)) {
                 return next(new Error("Socket user is not authorized."));
             }
             socket.user = {
@@ -89,7 +89,8 @@ const emitToAdmins = (event, payload) => {
         return;
     // Booking events are invalidation hints; never broadcast full private booking records.
     if (event.startsWith("booking:")) return ioInstance.to("booking-admins").emit(event, {});
-    ioInstance.to("admins").emit(event, payload);
+    // Invalidation only: an admin room may contain users assigned to different yards.
+    ioInstance.to("admins").emit(event, {});
 };
 exports.emitToAdmins = emitToAdmins;
 const emitToUser = (userId, event, payload) => {

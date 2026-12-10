@@ -41,9 +41,11 @@ const value = (document, key) => {
     return raw && typeof raw === "object" && "_id" in raw ? raw._id : raw;
 };
 const matches = (document, query) => Object.entries(query).every(([key, expected]) => {
+    if (key === "$and") return expected.every((item) => matches(document, item));
     if (key === "$or") return expected.some((item) => matches(document, item));
     const actual = value(document, key);
     if (expected && typeof expected === "object" && !(expected instanceof RegExp)) {
+        if (Object.hasOwn(expected, "$ne")) return expected.$ne === null ? actual != null : actual !== expected.$ne;
         if (Array.isArray(expected.$in)) return expected.$in.includes(actual);
     }
     if (expected instanceof RegExp) return expected.test(String(actual ?? ""));
@@ -102,6 +104,7 @@ function createHarness({ bookings = [], legacyRows = [] } = {}) {
         "../models/YardArea.js": { default: YardArea },
         "../utils/storageOccupancy.js": require("../utils/storageOccupancy.js"),
         "../utils/storagePagination.js": require("../utils/storagePagination.js"),
+        "../services/storageMembership.js": require("../services/storageMembership.js"),
     };
     vm.runInNewContext(fs.readFileSync(filename, "utf8"), {
         module: moduleUnderTest, exports: moduleUnderTest.exports,

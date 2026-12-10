@@ -641,8 +641,10 @@ const getInventoryQueryLimit = (value) => {
     const requested = Math.floor(Number(value) || INVENTORY_LIST_LIMIT);
     return Math.min(Math.max(requested, 25), INVENTORY_LIST_LIMIT) + 1;
 };
-let inventoryStatsCache = { value: null, expiresAt: 0, promise: null };
+const inventoryStatsCaches = new Map();
 const loadInventoryStats = async ({ force = false } = {}) => {
+    const key = JSON.stringify(require("../services/yardAccess.js").yardFilter());
+    const inventoryStatsCache = inventoryStatsCaches.get(key) || { value: null, expiresAt: 0, promise: null };
     const now = Date.now();
     if (!force && inventoryStatsCache.value && inventoryStatsCache.expiresAt > now) {
         return inventoryStatsCache.value;
@@ -671,11 +673,7 @@ const loadInventoryStats = async ({ force = false } = {}) => {
                 inventoryTeu: Number(row.inventoryTeu) || 0,
                 inventoryFeu: Number(row.inventoryFeu) || 0,
             };
-            inventoryStatsCache = {
-                value,
-                expiresAt: Date.now() + INVENTORY_STATS_CACHE_TTL_MS,
-                promise: null,
-            };
+            Object.assign(inventoryStatsCache, { value, expiresAt: Date.now() + INVENTORY_STATS_CACHE_TTL_MS, promise: null });
             return value;
         })
         .catch((error) => {
@@ -683,7 +681,9 @@ const loadInventoryStats = async ({ force = false } = {}) => {
             if (previousValue) return previousValue;
             throw error;
         });
-    inventoryStatsCache = { ...inventoryStatsCache, promise };
+    inventoryStatsCache.promise = promise;
+    if (inventoryStatsCaches.size > 100) inventoryStatsCaches.clear();
+    inventoryStatsCaches.set(key, inventoryStatsCache);
     return promise;
 };
 const getInventoryStats = async (req, res) => {

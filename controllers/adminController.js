@@ -17,6 +17,7 @@ const listUsers = async (req, res) => {
     const { userType, status, search, role } = req.query;
     const filter = {};
     if (userType) filter.userType = userType;
+    if (userType === "admin" && req.yardSelection) filter.assignedYards = req.yardSelection;
     if (status && status !== "all") {
         const statuses = String(status).split(",").map((value) => value.trim()).filter(Boolean);
         if (statuses.length) filter.status = statuses.length === 1 ? statuses[0] : { $in: statuses };
@@ -50,7 +51,7 @@ const listClients = async (req, res) => {
 exports.listClients = listClients;
 const getUserById = async (req, res) => {
     const user = await User_js_1.default.findById(req.params.id);
-    if (!user) {
+    if (!user || (req.path?.startsWith("/clients/") && user.userType !== "client")) {
         return res.status(404).json({ success: false, message: "User not found." });
     }
     return res.json({ success: true, user: (0, authController_js_1.safeUser)(user) });
@@ -128,6 +129,7 @@ exports.createClient = createClient;
 
 const createAdminUser = async (req, res) => {
     const { name, email, password, role, permissions } = req.body;
+    const assignedYards = await require("../services/yardAccess.js").validateAssignments(req.body.assignedYards || []);
     if (!name || !email || !password) {
         return res.status(400).json({ success: false, message: "Name, email, and password are required." });
     }
@@ -143,6 +145,7 @@ const createAdminUser = async (req, res) => {
         password,
         userType: "admin",
         role: selectedRole,
+        assignedYards,
         status: "active",
         isEmailVerified: true,
         permissions: ["super_admin", "admin"].includes(selectedRole) ? (0, permissions_js_1.getAllAccessPermissions)() : (0, permissions_js_1.normalizePermissions)(permissions),
@@ -157,10 +160,14 @@ const createAdminUser = async (req, res) => {
 exports.createAdminUser = createAdminUser;
 const updateUser = async (req, res) => {
     const user = await User_js_1.default.findById(req.params.id);
-    if (!user) {
+    if (!user || (req.path?.startsWith("/clients/") && user.userType !== "client")) {
         return res.status(404).json({ success: false, message: "User not found." });
     }
     const { name, email, status, role, permissions, companyName, companyAddress, companyType, companyTypeOther, phoneNumber, representativeFirstName, representativeMiddleName, representativeLastName, representativePosition, } = req.body;
+    if (req.body.assignedYards !== undefined) {
+        if (req.user.role !== "super_admin" || user.userType !== "admin" || user.isLockedSeed) return res.status(403).json({ success: false, message: "Yard assignment is restricted to internal accounts managed by a super administrator." });
+        user.assignedYards = await require("../services/yardAccess.js").validateAssignments(req.body.assignedYards);
+    }
     if (user.isLockedSeed) {
         user.name = name || user.name;
     }
@@ -169,7 +176,7 @@ const updateUser = async (req, res) => {
         user.email = email ? email.toLowerCase().trim() : user.email;
         user.status = status ?? user.status;
         const allowedRoles = ["super_admin", "admin", "staff"];
-        if (role !== undefined) {
+        if (role !== undefined && user.userType === "admin") {
             if (!allowedRoles.includes(role)) {
                 return res.status(400).json({ success: false, message: "Invalid admin role." });
             }
@@ -206,7 +213,7 @@ const updateUser = async (req, res) => {
 exports.updateUser = updateUser;
 const deleteUser = async (req, res) => {
     const user = await User_js_1.default.findById(req.params.id);
-    if (!user) {
+    if (!user || (req.path?.startsWith("/clients/") && user.userType !== "client")) {
         return res.status(404).json({ success: false, message: "User not found." });
     }
     if (String(user._id) === String(req.user?._id)) {

@@ -94,6 +94,8 @@ const userSchema = new mongoose_1.default.Schema({
         auditTrail: { type: permissionsSchema, default: () => ({ view: false, create: false, edit: false, delete: false }) },
         settings: { type: permissionsSchema, default: () => ({ view: false, create: false, edit: false, delete: false }) },
     },
+    assignedYards: [{ type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", index: true }],
+    tokenVersion: { type: Number, default: 0, select: false },
     passwordResetOtpHash: { type: String, select: false, default: "" },
     passwordResetExpiresAt: { type: Date, default: null },
     passwordResetAttempts: { type: Number, default: 0 },

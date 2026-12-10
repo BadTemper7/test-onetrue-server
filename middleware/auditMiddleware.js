@@ -42,6 +42,7 @@ const auditAdminMutations = (req, res, next) => {
         const user = req.user || {};
         const recordId = String(req.params?.id || req.params?.preAdviceId || req.body?.id || "");
         AuditLog_js_1.default.create({
+            yard: /^[a-f0-9]{24}$/i.test(req.yardSelection || "") ? req.yardSelection : null,
             user: user._id || null,
             userName: user.name || user.companyName || "Administrator",
             userEmail: user.email || "",

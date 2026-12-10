@@ -28,7 +28,7 @@ router.use((_req, res, next) => {
   res.set({ "Cache-Control": "private, no-store, max-age=0", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex, nofollow, noarchive", "X-Content-Type-Options": "nosniff" });
   next();
 });
-router.post("/access", protect, asyncHandler(async (req, res) => {
+router.post("/access", protect, require("../services/yardAccess.js").yardAccess, asyncHandler(async (req, res) => {
   const key = req.body?.key;
   if (!validKey(key)) return res.status(400).json({ success: false, message: "Invalid document key." });
   if (!await canAccessDocument(req.user, key, models)) return notFound(res);

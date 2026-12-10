@@ -118,4 +118,5 @@ yardBlockSchema.pre("validate", function () {
     this.rotation = Number(this.rotation) || 0;
     this.sortOrder = Number(this.sortOrder) || 0;
 });
+require("../services/yardAccess.js").applyYardAccess(yardBlockSchema, true);
 exports.default = mongoose_1.default.model("YardBlock", yardBlockSchema);

@@ -4,9 +4,9 @@ const User = require("../models/User.js").default;
 
 // Count the entire collection using a single database aggregation. These
 // endpoints intentionally have no page/limit inputs and do not read table rows.
-const summarizeUsers = async (userType) => {
+const summarizeUsers = async (userType, yardId = "") => {
   const groups = await User.aggregate([
-    { $match: { userType } },
+    { $match: { userType, ...(yardId ? { assignedYards: new (require("mongoose").Types.ObjectId)(yardId) } : {}) } },
     { $group: { _id: { status: "$status", role: "$role" }, count: { $sum: 1 } } },
   ]);
   const byStatus = {};
@@ -23,8 +23,8 @@ const summarizeUsers = async (userType) => {
   return { total, byStatus, byRole };
 };
 
-const getAdminUserStats = async (_req, res) => {
-  const { total, byStatus, byRole } = await summarizeUsers("admin");
+const getAdminUserStats = async (req, res) => {
+  const { total, byStatus, byRole } = await summarizeUsers("admin", req.yardSelection || "");
   return res.json({
     success: true,
     stats: {

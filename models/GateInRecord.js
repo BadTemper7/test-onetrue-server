@@ -22,4 +22,6 @@ const gateInRecordSchema = new mongoose_1.default.Schema({
     completedAt: { type: Date, default: Date.now },
     encodedBy: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "User", required: true },
 }, { timestamps: true });
+gateInRecordSchema.add({ unassignedFromYard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true } });
+require("../services/yardAccess.js").applyYardAccess(gateInRecordSchema);
 exports.default = mongoose_1.default.model("GateInRecord", gateInRecordSchema);

@@ -19,11 +19,13 @@ function assertSameYard(recordYard, areaYard) {
 async function resolveNewYard(raw, Yard = require("../models/Yard.js").default) {
   const id = parseYardId(raw);
   if (id) {
-    const found = await Yard.findOne({ _id: id, status: "active" });
+    require("./yardAccess.js").assertYard(id);
+    const found = await Yard.findOne({ _id: id, status: "active", removedAt: null });
     if (!found) throw invalid("Select an active yard.");
     return found;
   }
-  const active = await Yard.find({ status: "active" }).limit(2);
+  const scope = require("./yardAccess.js").yardFilter();
+  const active = await Yard.find({ status: "active", removedAt: null, ...(scope.yard ? { _id: scope.yard } : {}) }).limit(2);
   if (active.length !== 1) throw invalid(active.length ? "Select a destination yard." : "No active yard is configured. Contact the administrator.", active.length ? 400 : 409);
   return active[0];
 }
@@ -49,7 +51,7 @@ function unassignedYardQuery(name) {
     : name === "PreAdvice"
       ? { status: { $in: ["draft", "submitted", "pending_admin_confirmation", "rejected", "cancelled"] }, plannedArea: null, plannedBlock: null }
       : null;
-  return conditions ? { yard: null, $nor: [conditions] } : { yard: null };
+  return conditions ? { yard: null, unassignedFromYard: null, $nor: [conditions] } : { yard: null, unassignedFromYard: null };
 }
 // The previous multi-yard patch allowed a provisional client-selected yard.
 // Remove only those provisional assignments during explicit migration; leave

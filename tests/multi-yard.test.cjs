@@ -29,15 +29,15 @@ test("slot assignment accepts own yard, rejects other yards and missing legacy a
 });
 function loadMaster({unassigned=false,duplicate=false}={}){
  let created, updated, queried, emitted=[];
- const Yard={find(q){queried=q;return {sort(){return this},lean:async()=>[{_id:A,name:"Main",code:"MAIN",status:"active"}]}},create:async data=>{if(duplicate)throw Object.assign(new Error("duplicate"),{code:11000});created=data;return {_id:B,...data}},findByIdAndUpdate:async(id,patch)=>{updated=patch;return {_id:id,status:"active",...patch.$set}}};
+ const Yard={find(q){queried=q;return {sort(){return this},lean:async()=>[{_id:A,name:"Main",code:"MAIN",status:"active"}]}},create:async data=>{if(duplicate)throw Object.assign(new Error("duplicate"),{code:11000});created=data;return {_id:B,...data}},findOneAndUpdate:async(filter,patch)=>{updated=patch;return {_id:filter._id,status:"active",...patch.$set}}};
  const module={exports:{}};
- vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../controllers/yardMasterController.js"),"utf8"),{module,exports:module.exports,require(name){if(name==="../models/Yard.js")return {default:Yard}; if(name==="../services/yardScope.js")return require("../services/yardScope.js");if(name==="../socket/socket.js")return {emitToAdmins:(...args)=>emitted.push(args)};if(name.startsWith("../models/"))return {default:{exists:async()=>unassigned}};throw new Error(name)}});
+ vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../controllers/yardMasterController.js"),"utf8"),{module,exports:module.exports,require(name){if(name==="mongoose")return {};if(name==="../services/yardAccess.js")return {assertYard(){},operationalModels:["YardArea","Booking","PreAdvice","InventoryContainer","GateInRecord","ReleaseReport"]};if(name==="../models/Yard.js")return {default:Yard}; if(name==="../services/yardScope.js")return require("../services/yardScope.js");if(name==="../socket/socket.js")return {emitToAdmins:(...args)=>emitted.push(args)};if(name.startsWith("../models/"))return {default:{exists:async()=>unassigned}};throw new Error(name)}});
  return {api:module.exports,get created(){return created},get updated(){return updated},get queried(){return queried},emitted};
 }
 const res=()=>({code:200,status(code){this.code=code;return this},json(data){this.data=data;return data}});
-test("yard directory for clients exposes only active sites",async()=>{
- const master=loadMaster(), response=res(); await master.api.listYards({user:{userType:"client"}},response);
- assert.equal(master.queried.status,"active");assert.equal(response.data.yards[0].id,A);
+test("yard directory for assigned staff exposes only active assigned sites",async()=>{
+ const master=loadMaster(), response=res(); await master.api.listYards({user:{userType:"admin",role:"staff",assignedYards:[A]}},response);
+ assert.equal(master.queried.status,"active");assert.equal(master.queried._id.$in[0],A);assert.equal(response.data.yards[0].id,A);
 });
 test("yard creation requires legacy backfill and rejects duplicate codes",async()=>{
  const body={name:"North Yard",code:"north",address:"Manila"};
@@ -93,5 +93,5 @@ test("migration can clear only provisional pending choices even after a second y
  assert.ok(unassignedYardQuery("Booking").$nor[0].status.$in.includes("pending_admin_approval"));
  assert.equal(unassignedYardQuery("Booking").$nor[0].assignedArea,null);
  assert.equal(unassignedYardQuery("Booking").$nor[0].assignedBlock,null);
- assert.deepEqual(unassignedYardQuery("ReleaseReport"),{yard:null});
+ assert.deepEqual(unassignedYardQuery("ReleaseReport"),{yard:null,unassignedFromYard:null});
 });
