@@ -69,6 +69,7 @@ router.patch(
     notificationController_js_1.markNotificationRead,
   ),
 );
+router.get("/yards", authMiddleware_js_1.verifiedClientOnly, (0, asyncHandler_js_1.default)(bookingController_js_1.listClientYards));
 router.get(
   "/bookings",
   authMiddleware_js_1.verifiedClientOnly,

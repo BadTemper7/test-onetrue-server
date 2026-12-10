@@ -1699,9 +1699,20 @@ const resubmitClientBooking = async (req, res) => {
     return res.json({ success: true, message: "Booking resubmitted. Please wait for admin approval.", booking: payload });
 };
 exports.resubmitClientBooking = resubmitClientBooking;
+const { clientBookingScope, summarizeClientBookings } = require("../services/clientWorkspace.js");
+const listClientYards = async (req, res) => {
+    const ids = await Booking_js_1.default.distinct("yard", { client: req.user._id, yard: { $ne: null } });
+    const yards = await require("../models/Yard.js").default.find({ _id: { $in: ids }, removedAt: null }).select("name code").sort({ name: 1 }).lean();
+    return res.json({ success: true, yards: yards.map(y => ({ id: String(y._id), name: y.name, code: y.code })) });
+};
+exports.listClientYards = listClientYards;
 const listClientBookings = async (req, res) => {
-    const bookings = await populateBooking(Booking_js_1.default.find({ client: req.user._id })).sort({ createdAt: -1 }).limit(300).lean();
-    return res.json({ success: true, bookings: bookings.map(safeBooking) });
+    const scope = clientBookingScope(req.user._id, req.query?.yardId);
+    const [bookings, groups] = await Promise.all([
+        populateBooking(Booking_js_1.default.find(scope)).sort({ createdAt: -1 }).limit(300).lean(),
+        Booking_js_1.default.aggregate([{ $match: scope }, { $group: { _id: { status: "$status", yard: { $ifNull: ["$yard", null] } }, count: { $sum: 1 } } }])
+    ]);
+    return res.json({ success: true, bookings: bookings.map(safeBooking), summary: summarizeClientBookings(groups), limit: 300 });
 };
 exports.listClientBookings = listClientBookings;
 const getClientBooking = async (req, res) => {
