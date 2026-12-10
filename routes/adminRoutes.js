@@ -44,6 +44,7 @@ router.patch("/yards/:id", (0, authMiddleware_js_1.requirePermission)("yardSetup
 router.delete("/yards/:id", authMiddleware_js_1.superAdminOnly, (0, asyncHandler_js_1.default)(yardMaster.removeYard));
 router.post("/yards/:id/reassign-records", authMiddleware_js_1.superAdminOnly, (0, asyncHandler_js_1.default)(yardMaster.reassignYardRecords));
 
+router.get("/audit-logs/export", (0, authMiddleware_js_1.requirePermission)("reports", "view"), (0, asyncHandler_js_1.default)(auditController_js_1.exportAuditLogs));
 router.get(
   "/audit-logs",
   (0, authMiddleware_js_1.requirePermission)("reports", "view"),
@@ -151,6 +152,9 @@ router.delete(
 );
 // All reports routes require the same reports:view permission. The overview
 // aggregates every matching record; only /releases uses page/pageSize.
+const volumeUtilization = require("../controllers/volumeUtilizationController.js");
+router.get("/reports/volume-utilization", (0, authMiddleware_js_1.requirePermission)("reports", "view"), (0, asyncHandler_js_1.default)(volumeUtilization.getVolumeUtilization));
+router.get("/reports/volume-utilization/export", (0, authMiddleware_js_1.requirePermission)("reports", "view"), (0, asyncHandler_js_1.default)(volumeUtilization.exportVolumeUtilization));
 router.get(
   "/reports/overview",
   (0, authMiddleware_js_1.requirePermission)("reports", "view"),
