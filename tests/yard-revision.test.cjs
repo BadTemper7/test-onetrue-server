@@ -32,5 +32,5 @@ test("query middleware scopes direct record reads as well as lists",async()=>{
   });
 });
 test("storage membership filters keep preexisting stored records, allow explicit re-add, exclude releases",()=>{
-  for(const source of ["booking","legacy"]){const active=membershipFilter(source), available=membershipFilter(source,true);assert.equal(active.$or[0].storageMonitoringAssigned.$ne,false);assert.equal(available.$or[0].storageMonitoringAssigned,false);assert.equal(active.$or[1].storageMonitoringAssigned,true);assert.equal(available.$or[1].storageMonitoringAssigned.$ne,true);assert.ok(!active.$or.flatMap(q=>q.status.$in).includes("released"));}
+  for(const source of ["booking","legacy"]){const active=membershipFilter(source), available=membershipFilter(source,true);assert.equal(active.$or[0].storageMonitoringAssigned.$ne,false);assert.equal(available.$or[0].storageMonitoringAssigned,false);assert.equal(active.$or.length,1);assert.equal(available.$or[1].storageMonitoringAssigned,undefined);assert.ok(!active.$or.flatMap(q=>q.status.$in).includes("released"));}
 });

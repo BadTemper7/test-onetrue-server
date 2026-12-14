@@ -63,7 +63,7 @@ test("revision query only reads the authenticated client's bookings and notices"
     let count = 1;
     let noticeCount = 1;
     const model = (name) => ({ findOne(filter) { calls.push([name, "find", filter]); return { sort() { return this; }, select() { return this; }, lean: async () => ({ _id: name, updatedAt: new Date(0) }) }; }, countDocuments(filter) { calls.push([name, "count", filter]); return name === "booking" ? count : noticeCount; } });
-    const controller = load("controllers/realtimeController.js", { "../models/Booking.js": { default: model("booking") }, "../models/Notification.js": { default: model("notice") } });
+    const controller = load("controllers/realtimeController.js", { "../models/Booking.js": { default: model("booking") }, "../models/Notification.js": { default: model("notice") }, "../models/Yard.js": { default: model("yard") } });
     const r1 = response(); await controller.getRealtimeRevision({ user: client }, r1);
     assert.deepEqual(calls[0], ["booking", "find", { client: "client" }]);
     assert.deepEqual(calls[2], ["notice", "find", { recipient: "client" }]);

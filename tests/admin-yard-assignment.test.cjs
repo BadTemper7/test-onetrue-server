@@ -42,15 +42,14 @@ function approve(h,body){return h.api.approveBooking({params:{id:"booking"},user
 test("clients can submit without yard and cannot override it in the request",async()=>{
  for(const extra of [{},{yardId:B},{yardId:{$ne:null}}]){const h=harness();const r=await submit(h,extra);assert.equal(r.code,201);assert.equal(h.created.yard,null);assert.equal(r.body.booking.yardId,"");assert.deepEqual(h.alerts,["booking:submitted"]);}
 });
-test("admin chooses a yard at approval; cross-yard areas or blocks and later cross-yard changes are rejected",async()=>{
+test("pre-advice approves only the receiving yard; physical assignment is rejected",async()=>{
  const h=harness();await submit(h);
- let r=await approve(h,{yardId:A,areaId:"b",blockId:"b1"});assert.equal(r.code,409);assert.equal(h.saved,undefined);
- r=await approve(h,{yardId:B,areaId:"b",blockId:"a1"});assert.equal(r.code,404);assert.equal(h.saved,undefined);
- r=await approve(h,{yardId:B,areaId:"b",blockId:"b1"});assert.equal(r.code,200);assert.equal(h.saved.yard,B);assert.equal(h.saved.assignedArea,"b");assert.equal(r.body.booking.yardName,"Second Yard");assert.ok(h.notices.at(-1).message.includes("Second Yard"));assert.ok(h.events.some(e=>e[0]==="client"&&e[1]==="booking:approved"));
- r=await approve(h,{yardId:A,areaId:"a",blockId:"a1"});assert.equal(r.code,409);assert.equal(h.saved.yard,B);
+ let r=await approve(h,{yardId:A,areaId:"b",blockId:"b1"});assert.equal(r.code,400);assert.equal(h.saved,undefined);
+ r=await approve(h,{yardId:B});assert.equal(r.code,200);assert.equal(h.saved.yard,B);assert.equal(h.saved.assignedArea,null);assert.equal(h.saved.assignedBlock,null);assert.equal(h.booking.storageMonitoringAssigned,false);assert.equal(r.body.booking.yardName,"Second Yard");assert.ok(h.notices.at(-1).message.includes("Second Yard"));assert.ok(h.events.some(e=>e[0]==="client"&&e[1]==="booking:approved"));
+ r=await approve(h,{yardId:A});assert.equal(r.code,409);assert.equal(h.saved.yard,B);
 });
-test("old admin callers can derive the destination from a selected area; resubmission clears the previous provisional yard",async()=>{
- const h=harness();await submit(h);const approved=await approve(h,{areaId:"a",blockId:"a1"});assert.equal(approved.code,200);assert.equal(h.saved.yard,A);
+test("resubmission clears the previous provisional yard",async()=>{
+ const h=harness();await submit(h);const approved=await approve(h,{yardId:A});assert.equal(approved.code,200);assert.equal(h.saved.yard,A);
  h.booking.status="rejected";h.booking.assignedArea=null;h.booking.assignedBlock=null;
  const r=response();await h.api.resubmitClientBooking({params:{id:"booking"},user:{_id:"client"},body:{...payload,yardId:B}},r);assert.equal(r.code,200);assert.equal(h.saved.yard,"");assert.equal(h.booking.yard,null);assert.equal(h.booking.status,"pending_admin_approval");assert.ok(h.alerts.includes("booking:resubmitted"));
 });

@@ -11,7 +11,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const EVENT_TYPES = Object.freeze([
   "reserved", "smtp_accepted", "smtp_rejected", "smtp_unconfirmed", "rate_limited",
 ]);
-const FLOW_TYPES = Object.freeze(["request_otp", "resend_otp"]);
+const FLOW_TYPES = Object.freeze(["request_otp", "resend_otp", "password_reset"]);
 const SAFE_ERROR_CODES = new Set([
   "EAUTH", "ETIMEDOUT", "ECONNECTION", "ECONNRESET", "EENVELOPE",
   "ESOCKET", "EDNS", "SMTP_REJECTED", "SMTP_ERROR", "ECONNREFUSED",

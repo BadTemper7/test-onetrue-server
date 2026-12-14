@@ -21,12 +21,31 @@ const monthRange = (raw, now = new Date()) => {
 const bookingStatuses = ["gate_in_approved", "stored_in_assigned_area", "gate_out_requested", "gate_out_approved", "gate_out_reversal_requested", "completed_gate_out_done", "cancelled", "rejected"];
 const terminal = new Set(["completed_gate_out_done", "cancelled", "rejected"]);
 
+// The first recorded cross-yard move provides the origin; later events split
+// the physical custody interval. Missing older movements cannot be inferred.
+function yardIntervals(record, entry, exit, yardIds) {
+  if (!yardIds || !entry) return [[entry, exit]];
+  const permitted = new Set(yardIds.map(id));
+  const moves = (record.storageLocationHistory || []).filter(m => m.action === "move" && id(m.fromYard) && id(m.toYard) && id(m.fromYard) !== id(m.toYard) && date(m.changedAt)).sort((a,b)=>+date(a.changedAt)-+date(b.changedAt));
+  let current = moves.length ? id(moves[0].fromYard) : id(record.yard);
+  let start = entry; const intervals=[];
+  for (const move of moves) {
+    const when=date(move.changedAt);
+    if (+when <= +entry) { current=id(move.toYard); continue; }
+    if (exit && +when >= +exit) break;
+    if (permitted.has(current)) intervals.push([start,when]);
+    start=when; current=id(move.toYard);
+  }
+  if (permitted.has(current)) intervals.push([start,exit]);
+  return intervals;
+}
+
 // End-of-day physical TEUs, not reserved slots or storage-monitor membership.
 // Historical capacity and yard movement snapshots are not stored by this system.
-function calculateVolumeUtilization({ range, blocks = [], bookings = [], inventory = [], releases = [] }) {
+function calculateVolumeUtilization({ range, blocks = [], bookings = [], inventory = [], releases = [], yardIds = null }) {
   const capacity = round(blocks.filter(b => ["active", "full"].includes(b.status || "active"))
     .reduce((sum,b) => sum + Math.max(0, Number(b.teuSlots) || 0) * (teu(b.containerSize) || 1), 0));
-  const quality = { capacityBasis: "current_configured_active_blocks", yardBasis: "current_record_assignment", method: "mean_daily_end_snapshots", recordsUsed: 0, estimatedEntries: 0, missingEntryDates: 0, missingReleaseDates: 0, legacyReleaseHistoryUnavailable: 0, invalidContainerSizes: 0, orphanReleaseRecords: 0, invalidIntervals: 0 };
+  const quality = { capacityBasis: "current_configured_active_blocks", yardBasis: "recorded_cross_yard_transfers_current_assignment_fallback", method: "mean_daily_end_snapshots", recordsUsed: 0, estimatedEntries: 0, missingEntryDates: 0, missingReleaseDates: 0, legacyReleaseHistoryUnavailable: 0, invalidContainerSizes: 0, orphanReleaseRecords: 0, invalidIntervals: 0 };
   const points = [];
   for (let t = +range.start; t <= +range.end; t += DAY) points.push({ date: localDay(t), asOf: new Date(Math.min(t + DAY - 1, +range.end)), actualTeu: 0 });
   const snapshots = points.map(p => +p.asOf);
@@ -55,7 +74,7 @@ function calculateVolumeUtilization({ range, blocks = [], bookings = [], invento
     if (!entry && !report && ["cancelled", "rejected"].includes(b.status)) continue;
     if (entry && +entry > +range.end) continue;
     if (!exit && terminal.has(b.status)) { quality.missingReleaseDates++; continue; }
-    add(entry, exit, b.containerSize || report?.containerSize, estimated);
+    for (const [from,to] of yardIntervals(b,entry,exit,yardIds)) add(from,to,b.containerSize || report?.containerSize,estimated);
   }
   for (const r of releaseMap.values()) {
     const exit = date(r.releasedAt);
@@ -70,7 +89,7 @@ function calculateVolumeUtilization({ range, blocks = [], bookings = [], invento
     if (item.status === "released") { quality.legacyReleaseHistoryUnavailable++; continue; }
     if (![...STORED_LEGACY_STATUSES, "awaiting_yard_assignment"].includes(item.status)) continue;
     // Legacy inventory is created on Gate-In; no historical exit dates exist.
-    add(entry, null, item.containerSize, true);
+    for (const [from,to] of yardIntervals(item,entry,null,yardIds)) add(from,to,item.containerSize,true);
   }
   let total = 0, occupied = 0;
   for (const [index, point] of points.entries()) {
@@ -83,4 +102,4 @@ function calculateVolumeUtilization({ range, blocks = [], bookings = [], invento
   const average = points.length ? total / points.length : 0;
   return { targetCapacityTeu: capacity, averageStoredTeu: round(average), availableCapacityTeu: round(Math.max(capacity-average,0)), monthlyUtilization: capacity > 0 ? round(average/capacity*100) : null, daysReported: points.length, daily: points, quality };
 }
-module.exports = { monthRange, calculateVolumeUtilization, bookingStatuses, localDay };
+module.exports = { monthRange, calculateVolumeUtilization, bookingStatuses, localDay, yardIntervals };

@@ -4,7 +4,9 @@ const bcrypt = require("bcryptjs");
 const User = require("../models/User.js").default;
 const mailer = require("../config/mailer.js");
 const quota = require("../utils/registrationEmailLimit.js");
-const { classifySmtpFailure } = require("../utils/registrationEmailHistory.js");
+const history = require("../utils/registrationEmailHistory.js");
+const { classifySmtpFailure } = history;
+const log = (eventType, recipient, errorCode) => history.recordEmailEventSafely({eventType, flow:"password_reset", recipient, errorCode});
 const statuses = ["active", "verified", "pending", "resubmitted", "rejected"];
 const TTL = 10 * 60 * 1000;
 const COOLDOWN = 60 * 1000;
@@ -17,6 +19,16 @@ async function forgotPassword(req, res) {
   res.set("Cache-Control", "no-store");
   const email = emailOf(req.body?.email);
   if (!validEmail(email)) return res.status(400).json({ success: false, message: "Enter a valid registered email address." });
+  // Check global configuration/quota for everyone, before checking account
+  // existence. Never expose an account-specific delivery result publicly.
+  try { mailer.getTransporter(); if (!process.env.JWT_SECRET) throw new Error("Missing reset secret"); }
+  catch { return res.status(503).json({success:false,message:"Password recovery email is temporarily unavailable. Please contact support."}); }
+  const availability = await quota.getRegistrationEmailStatus();
+  if (!availability.allowed) {
+    log("rate_limited");
+    res.set("Retry-After", String(availability.retryAfterSeconds || 60));
+    return res.status(429).json({success:false,message:"Email sending is temporarily limited. Please try again later."});
+  }
   const now = new Date();
   const account = { email, userType: "client", status: { $in: statuses } };
   const eligible = { ...account, $or: [{ passwordResetLastSentAt: null }, { passwordResetLastSentAt: { $lte: new Date(+now - COOLDOWN) } }] };
@@ -25,7 +37,7 @@ async function forgotPassword(req, res) {
   try { slot = await quota.reserveRegistrationEmailSlot(); }
   catch (err) {
     // Do not disclose account existence through account-specific quota errors.
-    if (err.code === "REGISTRATION_EMAIL_LIMIT") return accepted(res);
+    if (err.code === "REGISTRATION_EMAIL_LIMIT") { log("rate_limited"); return accepted(res); }
     throw err;
   }
   const code = String(crypto.randomInt(0, 100000000)).padStart(8, "0");
@@ -36,17 +48,26 @@ async function forgotPassword(req, res) {
     if (!result.matchedCount) return accepted(res);
     await quota.startRegistrationEmailSend({ token: slot });
     sent = true;
+    log("reserved", email);
     try {
       await mailer.sendPasswordResetOtpEmail({ to: email, code });
       await quota.finishRegistrationEmailSend({ token: slot, outcome: "smtp_accepted" }).catch(() => undefined);
+      log("smtp_accepted", email);
     } catch (err) {
       // An ambiguous send may still deliver; retain its single-use code and quota.
-      await quota.finishRegistrationEmailSend({ token: slot, outcome: classifySmtpFailure(err) }).catch(() => undefined);
+      const outcome = classifySmtpFailure(err);
+      await quota.finishRegistrationEmailSend({ token: slot, outcome }).catch(() => undefined);
+      log(outcome, email, err?.code);
+      if (outcome === "smtp_rejected") await User.updateOne({...account,passwordResetOtpHash:hash},{$set:{passwordResetOtpHash:"",passwordResetExpiresAt:null}});
       console.warn("[password-reset] SMTP delivery not confirmed");
     }
     return accepted(res);
   } finally {
-    if (!sent) await quota.releaseUnstartedRegistrationEmailSlot({ token: slot }).catch(() => undefined);
+    if (!sent) {
+      // A code generated before an aborted SMTP attempt is unusable.
+      await User.updateOne({...account,passwordResetOtpHash:hash},{$set:{passwordResetOtpHash:"",passwordResetExpiresAt:null,passwordResetLastSentAt:null}}).catch(()=>undefined);
+      await quota.releaseUnstartedRegistrationEmailSlot({ token: slot }).catch(() => undefined);
+    }
   }
 }
 async function resetPassword(req, res) {

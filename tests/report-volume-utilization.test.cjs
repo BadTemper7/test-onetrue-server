@@ -59,8 +59,8 @@ test("over-capacity is not capped at 100 percent, available never becomes negati
 test("JSON and CSV share calculation and intersect permitted active yards", async () => {
   const vm = require("node:vm"), fs = require("node:fs"), path = require("node:path");
   const captured = [];
-  const datasets = { Yard: [{_id:"yard-a", name:"Yard A", code:"CY1"}], YardArea:[{_id:"area-a"}], YardBlock:blocks, Booking:[booking()], InventoryContainer:[], ReleaseReport:[] };
-  const fake = name => ({find(query){captured.push({name,query});const chain={select:()=>chain,sort:()=>chain,lean:async()=>datasets[name]};return chain;}});
+  const datasets = { Yard: [{_id:"yard-a", name:"Yard A", code:"CY1"}], YardArea:[{_id:"area-a"}], YardBlock:blocks, Booking:[booking({yard:"yard-a"})], InventoryContainer:[], ReleaseReport:[] };
+  const fake = name => ({find(query){captured.push({name,query});const chain={select:()=>chain,sort:()=>chain,lean:async()=>datasets[name]};return chain;},collection:{find(query){captured.push({name,query});return {toArray:async()=>datasets[name]};}}});
   const exported = {};
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../controllers/volumeUtilizationController.js"),"utf8"), { exports:exported, Date:class extends Date { constructor(...args){super(...(args.length?args:[now]));} }, require(name){ if(name.startsWith("../models/"))return {default:fake(path.basename(name,".js"))};if(name==="../services/yardAccess.js")return {yardFilter:()=>({yard:{$in:["yard-a"]}})};return require(path.resolve(__dirname,name)); }});
   const req = {query:{month:"2026-12",page:2,pageSize:1}};
@@ -72,6 +72,13 @@ test("JSON and CSV share calculation and intersect permitted active yards", asyn
   assert.ok(csv.includes('"Monthly Utilization (%)","1"'));
   assert.ok(csv.includes('"2026-12-03"'));
   assert.match(headers["Content-Type"],/csv/);
-  for(const q of captured.filter(q=>["Booking","InventoryContainer","ReleaseReport","YardArea"].includes(q.name))) assert.equal(JSON.stringify(q.query.yard),'{"$in":["yard-a"]}');
+  for(const q of captured.filter(q=>["ReleaseReport","YardArea"].includes(q.name))) assert.equal(JSON.stringify(q.query.yard),'{"$in":["yard-a"]}');
   for(const q of captured.filter(q=>q.name==="Yard"))assert.equal(JSON.stringify(q.query._id),'{"$in":["yard-a"]}');
+});
+
+test("cross-yard transfer splits daily occupancy, combined report does not double count",()=>{
+ const moved=booking({yard:"yard-b",storageLocationHistory:[{action:"move",fromYard:"yard-a",toYard:"yard-b",changedAt:"2026-12-01T16:00:00Z"}]});
+ for(const [yardIds,expected] of [[["yard-a"],[2,0,0]],[["yard-b"],[0,2,2]],[["yard-a","yard-b"],[2,2,2]],[["other"],[0,0,0]]]) {
+  assert.deepEqual(calculateVolumeUtilization({range,blocks,bookings:[moved],yardIds}).daily.map(d=>d.actualTeu),expected);
+ }
 });

@@ -173,6 +173,7 @@ const safeBookingContainer = (booking) => {
     return {
         id: String(doc._id),
         source: "booking",
+        yardId: doc.yard ? String(doc.yard._id || doc.yard) : "", yardName: doc.yard?.name || "",
         recordSource: doc.recordSource || "client_booking",
         legacyRegistrationNumber: doc.legacyRegistrationNumber || "",
         legacyRegisteredAt: doc.legacyRegisteredAt,
@@ -257,6 +258,7 @@ const safeContainer = (container) => {
     const block = doc.block || null;
     return {
         id: String(doc._id),
+        yardId: doc.yard ? String(doc.yard._id || doc.yard) : "", yardName: doc.yard?.name || "",
         preAdvice: doc.preAdvice?._id ? String(doc.preAdvice._id) : String(doc.preAdvice),
         gateIn: doc.gateIn?._id ? String(doc.gateIn._id) : String(doc.gateIn),
         preAdviceNumber: doc.preAdvice?.preAdviceNumber || "",
@@ -627,7 +629,7 @@ const INVENTORY_STORAGE_BOOKING_STATUSES = ["stored_in_assigned_area", "gate_out
 const INVENTORY_LEGACY_STATUSES = ["awaiting_yard_assignment", "in_yard", "for_billing", "pending_payment", "payment_verified", "cleared_for_gate_out", "released", "hold"];
 const INVENTORY_STORAGE_LEGACY_STATUSES = ["in_yard", "for_billing", "pending_payment", "payment_verified", "cleared_for_gate_out", "hold"];
 const INVENTORY_BOOKING_SELECT = [
-    "recordSource", "legacyRegistrationNumber", "legacyRegisteredAt", "legacyRegisteredBy", "legacyRegistrationReason",
+    "yard", "recordSource", "legacyRegistrationNumber", "legacyRegisteredAt", "legacyRegisteredBy", "legacyRegistrationReason",
     "historicalGateInDateType", "historicalSourceReference", "billingStartMethod", "migrationDate", "openingBalanceAmount", "openingCreditAmount",
     "bookingReference", "client", "containerNumber", "containerSize", "containerType", "containerLoadStatus", "rateType", "shippingLine",
     "bookingNumber", "blNumber", "status", "billingStatus", "assignedArea", "assignedBlock", "assignedBay", "assignedRow", "assignedTier",
@@ -762,10 +764,10 @@ const listInventoryContainers = async (req, res) => {
     const bookingIds = pageRefs.filter((item) => item.source === "booking").map((item) => item._id);
     const [containers, bookingContainers] = await Promise.all([
         legacyIds.length ? InventoryContainer_js_1.default.find({ _id: { $in: legacyIds } })
-            .populate("client", "name email companyName").populate("area", "name code").populate("block", "name code")
+            .populate("client", "name email companyName").populate("yard", "name code").populate("area", "name code").populate("block", "name code")
             .populate("preAdvice", "preAdviceNumber status").populate("gateIn", "gateInNumber status completedAt").lean() : [],
         bookingIds.length ? Booking_js_1.default.find({ _id: { $in: bookingIds } }).select(INVENTORY_BOOKING_SELECT)
-            .populate("client", "name email companyName").populate("assignedArea", "name code").populate("assignedBlock", "name code")
+            .populate("client", "name email companyName").populate("yard", "name code").populate("assignedArea", "name code").populate("assignedBlock", "name code")
             .populate("legacyRegisteredBy", "name").lean() : [],
     ]);
     const mapped = new Map();

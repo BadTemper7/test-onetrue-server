@@ -1878,24 +1878,11 @@ const approveBooking = async (req, res) => {
     if (booking.status === "approved_area_assigned" && !yardIdOf(booking.yard)) {
         return res.status(409).json({ success: false, message: "Existing approved booking has no yard. Complete the yard migration first." });
     }
-    let plan;
-    try {
-        plan = await validateYardAssignment({
-            areaId: req.body.areaId,
-            blockId: req.body.blockId,
-            bay: req.body.bay,
-            row: req.body.row,
-            tier: req.body.tier,
-            containerSize: booking.containerSize,
-            bookingId: booking._id,
-            yard: booking.status === "approved_area_assigned" ? booking.yard : null,
-            allowInitialAssignment: true,
-            requestedYardId: req.body.yardId,
-        });
-    }
-    catch (error) {
-        return handleValidationError(error, res);
-    }
+    // Pre-Advice selects only the receiving yard. Physical slots are assigned
+    // after Gate-In, exclusively through Storage Monitoring.
+    if (booking.status === "approved_area_assigned") return res.status(409).json({ success:false, message:"This booking is already approved. Use Storage Monitoring after Gate-In." });
+    if (req.body?.areaId || req.body?.blockId) return res.status(400).json({success:false,message:"Assign the block and slot in Storage Monitoring after Gate-In."});
+    const receivingYard = await resolveNewYard(req.body?.yardId || yardIdOf(booking.yard));
     const previousBlockId = booking.assignedBlock ? String(booking.assignedBlock) : "";
     if (!booking.bookingNumber) {
         booking.bookingNumber = await (0, bookingNumber_js_1.buildBookingNumber)();
@@ -1905,81 +1892,32 @@ const approveBooking = async (req, res) => {
     booking.rejectionReason = "";
     booking.approvedAt = new Date();
     booking.approvedBy = req.user._id;
-    booking.yard = plan.yard._id;
-    booking.assignedArea = plan.area._id;
-    booking.assignedBlock = plan.block._id;
-    booking.assignedBay = plan.bay;
-    booking.assignedRow = plan.row;
-    booking.assignedTier = plan.tier;
-    booking.assignedSlotNumber = plan.slotNumber;
-    booking.assignedAt = new Date();
-    booking.assignedBy = req.user._id;
+    booking.yard = receivingYard._id;
+    booking.assignedArea = null;
+    booking.assignedBlock = null;
+    booking.assignedBay = 1;
+    booking.assignedRow = 1;
+    booking.assignedTier = 1;
+    booking.assignedSlotNumber = "";
+    booking.assignedAt = null;
+    booking.assignedBy = null;
+    booking.storageMonitoringAssigned = false;
     booking.storageStartDate = booking.storageStartDate || booking.inDate || booking.expectedArrivalDate || booking.approvedAt;
     const requestedLoloPaymentStage = String(req.body.loloPaymentStage || "gate_out").trim().toLowerCase();
     if (!["gate_in", "gate_out"].includes(requestedLoloPaymentStage)) {
         return res.status(400).json({ success: false, message: "LOLO payment collection must be set to Gate-In or Gate-Out." });
     }
     booking.loloPaymentStage = requestedLoloPaymentStage;
-    const assignedToCongestionArea = Boolean(plan.area.isCongestionArea);
-    let congestionOption = null;
-    if (assignedToCongestionArea) {
-        congestionOption = await resolveCongestionSurchargeOption(booking, { requireCongestionSpace: false });
-        if (!congestionOption.available || !congestionOption.rate) {
-            return res.status(400).json({
-                success: false,
-                message: congestionOption.reason || "Congestion surcharge is not available for this booking.",
-            });
-        }
-        const existingCongestionCharge = (booking.additionalBillingCharges || []).find((item) => item.source === "congestion_surcharge");
-        if (existingCongestionCharge) {
-            existingCongestionCharge.rate = congestionOption.rate.id;
-            existingCongestionCharge.chargeCode = congestionOption.rate.chargeCode;
-            existingCongestionCharge.description = congestionOption.rate.description || "Congestion Surcharge";
-            existingCongestionCharge.quantity = 1;
-            existingCongestionCharge.rateAmount = congestionOption.rate.rateAmount;
-            existingCongestionCharge.amount = congestionOption.rate.rateAmount;
-            existingCongestionCharge.notes = "Automatically applied during pre-advice assignment to the designated congestion area.";
-            existingCongestionCharge.addedBy = req.user._id;
-            existingCongestionCharge.addedAt = new Date();
-        }
-        else {
-            booking.additionalBillingCharges.push({
-                rate: congestionOption.rate.id,
-                chargeCode: congestionOption.rate.chargeCode,
-                source: "congestion_surcharge",
-                description: congestionOption.rate.description || "Congestion Surcharge",
-                quantity: 1,
-                rateAmount: congestionOption.rate.rateAmount,
-                amount: congestionOption.rate.rateAmount,
-                notes: "Automatically applied during pre-advice assignment to the designated congestion area.",
-                addedBy: req.user._id,
-                addedAt: new Date(),
-            });
-        }
-    }
-    else {
-        booking.additionalBillingCharges = (booking.additionalBillingCharges || []).filter((item) => item.source !== "congestion_surcharge");
-    }
     const billingResult = await (0, exports.computeBookingBilling)(booking, { persist: true, phase: "gate_in" });
-    addHistory(booking, {
-        remarks: booking.loloPaymentStage === "gate_out"
-            ? `Booking approved and assigned to ${assignedToCongestionArea ? "the designated congestion area" : "a regular yard area"}. LOLO collection is deferred to Gate-Out. Storage, congestion, and other charges are also payable only at Gate-Out.`
-            : billingResult.hasMatchedRates
-                ? `Booking approved and assigned to ${assignedToCongestionArea ? "the designated congestion area" : "a regular yard area"}. Gate-In LOLO billing is PHP ${billingResult.total.toLocaleString()}. Storage, congestion, and other charges will be computed and collected during Gate-Out.`
-                : `Booking approved and assigned to ${assignedToCongestionArea ? "the designated congestion area" : "a regular yard area"}. Configure matching active Lift On and Lift Off rates before Gate-In payment and approval. Storage and other charges remain payable only at Gate-Out.`,
-        changedBy: req.user._id,
-    });
+    addHistory(booking, { remarks: `Booking approved for ${receivingYard.name}. Block and slot assignment will follow Gate-In in Storage Monitoring. LOLO collection: ${booking.loloPaymentStage}.`, changedBy: req.user._id });
     await booking.save();
-    await recalculateBlockOccupancy(plan.block._id);
-    if (previousBlockId && previousBlockId !== String(plan.block._id))
-        await recalculateBlockOccupancy(previousBlockId);
+    if (previousBlockId) await recalculateBlockOccupancy(previousBlockId);
     await booking.populate("client", "name email companyName phoneNumber");
     await booking.populate("yard", "name code address");
     await booking.populate("assignedArea", "name code isCongestionArea");
     await booking.populate("assignedBlock", "name code teuSlots occupiedSlots bayCount rowCount tierCount containerSize");
     const payload = safeBooking(booking);
     (0, socket_js_1.emitToAdmins)("booking:approved", payload);
-    (0, socket_js_1.emitToAdmins)("yard:slot_reserved", payload);
     (0, socket_js_1.emitToAdmins)("inventory:updated", payload);
     (0, socket_js_1.emitToUser)(booking.client?._id || booking.client, "booking:approved", payload);
     await notifyClient(booking, "Booking approved and QR generated", booking.loloPaymentStage === "gate_in"
@@ -1990,16 +1928,14 @@ const approveBooking = async (req, res) => {
         { label: "Driver", value: booking.driverName },
         { label: "Truck Plate", value: booking.truckPlateNumber },
         { label: "Assigned Yard", value: payload.yardName },
-        { label: "Assigned Area", value: payload.assignedAreaName },
-        { label: "Slot", value: payload.assignedSlotNumber },
         { label: "Tracking Page", value: getBookingTrackingUrl(booking.bookingNumber) },
     ], {
         qrCodeValue: booking.qrCodeValue,
         trackingUrl: getBookingTrackingUrl(booking.bookingNumber),
     });
     return res.json({ success: true, message: booking.loloPaymentStage === "gate_out"
-        ? "Booking approved and yard area assigned. LOLO payment will be collected at Gate-Out."
-        : "Booking approved, yard area assigned, and Gate-In LOLO billing initialized.", booking: payload });
+        ? "Booking approved for the receiving yard. LOLO payment will be collected at Gate-Out."
+        : "Booking approved for the receiving yard and Gate-In LOLO billing initialized.", booking: payload });
 };
 exports.approveBooking = approveBooking;
 const rejectBooking = async (req, res) => {
@@ -2214,10 +2150,10 @@ const approveBookingGateIn = async (req, res) => {
     if (!booking)
         return res.status(404).json({ success: false, message: "Booking not found." });
     if (booking.status !== "approved_area_assigned") {
-        return res.status(400).json({ success: false, message: "Only approved bookings with assigned area can be approved for Gate-In." });
+        return res.status(400).json({ success: false, message: "Only approved bookings can be approved for Gate-In." });
     }
-    if (!booking.assignedArea || !booking.assignedBlock) {
-        return res.status(400).json({ success: false, message: "Booking has no assigned yard area." });
+    if (!yardIdOf(booking.yard)) {
+        return res.status(400).json({ success: false, message: "Booking has no approved receiving yard." });
     }
     const loloPaymentStage = getLoloPaymentStage(booking);
     let gateInBillingResult = null;

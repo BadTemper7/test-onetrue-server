@@ -336,5 +336,8 @@ bookingSchema.pre("validate", function () {
 });
 bookingSchema.add({ unassignedFromYard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true } });
 bookingSchema.add({ storageMonitoringAssigned: { type: Boolean, default: null } });
+bookingSchema.add({ storageLocationHistory: { type: [mongoose_1.default.Schema.Types.Mixed], default: [] } });
+bookingSchema.index({ "storageLocationHistory.fromYard": 1 });
+bookingSchema.index({ "storageLocationHistory.toYard": 1 });
 require("../services/yardAccess.js").applyYardAccess(bookingSchema);
 exports.default = mongoose_1.default.model("Booking", bookingSchema);

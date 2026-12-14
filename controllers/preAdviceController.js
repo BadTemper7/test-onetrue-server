@@ -359,23 +359,9 @@ const confirmPreAdvice = async (req, res) => {
         return res.status(400).json({ success: false, message: `Pre-advice cannot be confirmed from ${preAdvice.status} status.` });
     }
     if (preAdvice.status === "confirmed" && !yardIdOf(preAdvice.yard)) return res.status(409).json({ success: false, message: "Existing confirmed pre-advice has no yard. Complete the yard migration first." });
-    let plan;
-    try {
-        plan = await validateYardPlan({
-            areaId: req.body.areaId,
-            blockId: req.body.blockId,
-            bay: req.body.bay,
-            row: req.body.row,
-            tier: req.body.tier,
-            containerSize: preAdvice.containerSize,
-            preAdviceId: preAdvice._id,
-            yard: preAdvice.status === "confirmed" ? preAdvice.yard : null,
-            requestedYardId: req.body.yardId,
-        });
-    }
-    catch (error) {
-        return handleValidationError(error, res);
-    }
+    if (preAdvice.status === "confirmed") return res.status(409).json({success:false,message:"This pre-advice is already confirmed."});
+    if (req.body?.areaId || req.body?.blockId || req.body?.plannedArea || req.body?.plannedBlock) return res.status(400).json({success:false,message:"Assign the block and slot in Storage Monitoring after Gate-In."});
+    const receivingYard = await require("../services/yardScope.js").resolveNewYard(req.body?.yardId || yardIdOf(preAdvice.yard));
     if (!preAdvice.bookingNumber) {
         preAdvice.bookingNumber = await (0, bookingNumber_js_1.buildBookingNumber)();
     }
@@ -384,15 +370,15 @@ const confirmPreAdvice = async (req, res) => {
     preAdvice.confirmedAt = new Date();
     preAdvice.rejectedAt = null;
     preAdvice.reviewedBy = req.user._id;
-    preAdvice.yard = plan.yard._id;
-    preAdvice.plannedArea = plan.area._id;
-    preAdvice.plannedBlock = plan.block._id;
-    preAdvice.plannedBay = plan.bay;
-    preAdvice.plannedRow = plan.row;
-    preAdvice.plannedTier = plan.tier;
-    preAdvice.plannedSlotNumber = plan.slotNumber;
-    preAdvice.plannedAt = new Date();
-    preAdvice.plannedBy = req.user._id;
+    preAdvice.yard = receivingYard._id;
+    preAdvice.plannedArea = null;
+    preAdvice.plannedBlock = null;
+    preAdvice.plannedBay = 1;
+    preAdvice.plannedRow = 1;
+    preAdvice.plannedTier = 1;
+    preAdvice.plannedSlotNumber = "";
+    preAdvice.plannedAt = null;
+    preAdvice.plannedBy = null;
     if (req.body.gateAppointmentAt) {
         preAdvice.gateAppointmentAt = req.body.gateAppointmentAt;
     }
@@ -408,14 +394,14 @@ const confirmPreAdvice = async (req, res) => {
         recipient: preAdvice.client?._id || preAdvice.client,
         type: "pre_advice_confirmed",
         title: "Pre-advice confirmed",
-        message: "Your pre-advice was confirmed and a yard location was assigned. The container can now proceed to Gate-In.",
+        message: "Your pre-advice was confirmed for the receiving yard. The container can now proceed to Gate-In.",
         bookingReference: preAdvice.bookingNumber || "",
         containerNumber: preAdvice.containerNumber || "",
         actionPath: "/booking-history",
     });
     return res.json({
         success: true,
-        message: "Pre-advice confirmed with yard location. Container can now proceed to Gate-In.",
+        message: "Pre-advice confirmed. Container can now proceed to Gate-In.",
         preAdvice: payload,
     });
 };
@@ -496,8 +482,8 @@ const completeGateIn = async (req, res) => {
     if (preAdvice.status !== "confirmed") {
         return res.status(400).json({ success: false, message: "Only confirmed pre-advice can be used for Gate-In." });
     }
-    if (!preAdvice.plannedArea || !preAdvice.plannedBlock) {
-        return res.status(400).json({ success: false, message: "This pre-advice has no approved yard location. Confirm it with area and block first." });
+    if (!yardIdOf(preAdvice.yard)) {
+        return res.status(400).json({ success: false, message: "This pre-advice has no approved receiving yard." });
     }
     const normalizedActual = normalizeContainerNumber(actualContainerNumber || preAdvice.containerNumber);
     if (normalizedActual !== preAdvice.containerNumber) {
@@ -543,20 +529,21 @@ const completeGateIn = async (req, res) => {
         bookingNumber: preAdvice.bookingNumber,
         blNumber: preAdvice.blNumber,
         customerName: preAdvice.client?.companyName || preAdvice.client?.name || "",
-        status: "in_yard",
-        area: preAdvice.plannedArea?._id || preAdvice.plannedArea,
-        block: preAdvice.plannedBlock?._id || preAdvice.plannedBlock,
-        bay: preAdvice.plannedBay || 1,
-        row: preAdvice.plannedRow || 1,
-        tier: preAdvice.plannedTier || 1,
-        slotNumber: preAdvice.plannedSlotNumber || "",
+        status: "awaiting_yard_assignment",
+        storageMonitoringAssigned: false,
+        area: null,
+        block: null,
+        bay: 1,
+        row: 1,
+        tier: 1,
+        slotNumber: "",
         storageStartDate: new Date(),
         containerCondition: containerCondition || "Good",
         truckPlateNumber,
         driverName,
         damageRemarks: damageRemarks || "",
-        assignedAt: new Date(),
-        assignedBy: preAdvice.plannedBy || req.user._id,
+        assignedAt: null,
+        assignedBy: null,
     });
     preAdvice.status = "used_for_gate_in";
     await preAdvice.save();
@@ -586,14 +573,14 @@ const completeGateIn = async (req, res) => {
         recipient: preAdvice.client?._id || preAdvice.client,
         type: "gate_in_completed",
         title: "Gate-In completed",
-        message: "Your container passed Gate-In and was placed in its approved yard location.",
+        message: "Your container passed Gate-In and is awaiting location assignment in Storage Monitoring.",
         bookingReference: preAdvice.bookingNumber || "",
         containerNumber: preAdvice.containerNumber || "",
         actionPath: "/booking-history",
     });
     return res.status(201).json({
         success: true,
-        message: "Gate-In completed. Container was automatically placed in the approved yard location.",
+        message: "Gate-In completed. Container is awaiting storage location assignment.",
         gateIn: gateInPayload,
         inventoryContainer: inventoryPayload,
     });

@@ -51,5 +51,8 @@ inventoryContainerSchema.index({ area: 1, status: 1, createdAt: -1, _id: -1 });
 inventoryContainerSchema.index({ area: 1, block: 1, status: 1, createdAt: -1, _id: -1 });
 inventoryContainerSchema.add({ unassignedFromYard: { type: mongoose_1.default.Schema.Types.ObjectId, ref: "Yard", default: null, index: true } });
 inventoryContainerSchema.add({ storageMonitoringAssigned: { type: Boolean, default: null } });
+inventoryContainerSchema.add({ storageLocationHistory: { type: [mongoose_1.default.Schema.Types.Mixed], default: [] } });
+inventoryContainerSchema.index({ "storageLocationHistory.fromYard": 1 });
+inventoryContainerSchema.index({ "storageLocationHistory.toYard": 1 });
 require("../services/yardAccess.js").applyYardAccess(inventoryContainerSchema);
 exports.default = mongoose_1.default.model("InventoryContainer", inventoryContainerSchema);

@@ -156,42 +156,14 @@ const getStorageYardSlotMap = async (req, res) => {
 const listAvailableContainers = (req, res) => listStoredContainers({ ...req, query: {
     ...(req.query || {}), membership: "available", visualizationOnly: "false", includeVisualization: "false", unpaginated: "false",
 } }, res);
-const bulkMembership = async (req, res) => {
-    const mongoose = require("mongoose");
-    const { invalid } = require("../services/yardScope.js");
-    const { membershipFilter } = require("../services/storageMembership.js");
-    const { action, containers, confirm } = req.body || {};
-    if (!["add", "remove"].includes(action) || confirm !== true || !Array.isArray(containers) || !containers.length || containers.length > 500) throw invalid("Confirm a bulk action with 1–500 selected containers.");
-    const groups = { booking: new Set(), legacy: new Set() };
-    for (const entry of containers) {
-        const source = entry?.source === "pre_advice" ? "legacy" : entry?.source;
-        if (!["booking", "legacy"].includes(source) || !validAreaId(entry?.id)) throw invalid("Invalid container selection.");
-        groups[source].add(entry.id.toLowerCase());
-    }
-    const session = await mongoose.startSession();
-    let changed = 0;
-    try {
-        await session.withTransaction(async () => {
-            changed = 0;
-            for (const [source, ids] of Object.entries(groups)) {
-                if (!ids.size) continue;
-                const Model = require(`../models/${source === "booking" ? "Booking" : "InventoryContainer"}.js`).default;
-                const filter = { _id: { $in: [...ids] }, ...membershipFilter(source, action === "add") };
-                if (action === "add") filter.yard = { $ne: null };
-                const result = await Model.updateMany(filter, { $set: { storageMonitoringAssigned: action === "add" } }, { session });
-                if (result.matchedCount !== ids.size) throw invalid("One or more containers are no longer eligible or are outside your yard access. Refresh and select again.", 409);
-                changed += result.modifiedCount;
-            }
-        });
-    } finally { await session.endSession(); }
-    require("../socket/socket.js").emitToAdmins("storage:membership_changed", {});
-    return res.json({ success: true, changed, message: `${changed} container(s) ${action === "add" ? "added to" : "removed from"} Storage Monitoring.` });
-};
+const bulkMembership = (req, res) => require("../services/storageLocationService.js").bulk(req, res);
+const listStorageLocations = (req, res) => require("../services/storageLocationService.js").locations(req, res);
 
 module.exports = {
     listStorageContainers,
     listAvailableContainers,
     bulkMembership,
+    listStorageLocations,
     listStorageYardAreas,
     getStorageYardSlotMap,
     getStorageYardBlocks,

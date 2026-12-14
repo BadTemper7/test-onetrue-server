@@ -40,6 +40,8 @@ const updateYard = async (req, res) => {
   catch (error) { if (error.code === 11000) throw invalid("Yard code already exists.", 409); throw error; }
   if (!yard) throw invalid("Yard not found.", 404);
   emitToAdmins("yard:updated", {});
+  // Names are referenced by ID; notify clients to reload their own authorized directory.
+  require("../socket/socket.js").getIO()?.to("clients").emit("yard:updated", {});
   return res.json({ success: true, yard: safe(yard) });
 };
 // Preserve a tombstone so detached records can be identified and reassigned as a

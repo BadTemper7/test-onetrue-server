@@ -8,7 +8,7 @@ const ReleaseReport = require("../models/ReleaseReport.js").default;
 const { yardFilter } = require("../services/yardAccess.js");
 const { monthRange, calculateVolumeUtilization, bookingStatuses } = require("../utils/volumeUtilization.js");
 const { csvLine } = require("../utils/reportCsv.js");
-const basis = "Daily end-of-day physical TEUs; today's value is as of generation. Monthly values are the mean of reported daily snapshots. Capacity uses currently configured active/full blocks in active areas. Historical yard assignments and capacity changes cannot be reconstructed. Missing legacy history may understate occupancy; zero means no documented occupancy.";
+const basis = "Daily end-of-day physical TEUs; today's value is as of generation. Monthly values are the mean of reported daily snapshots. Capacity uses currently configured active/full blocks in active areas. Recorded cross-yard transfers split daily occupancy at the transfer time. Older undocumented transfers and historical capacity changes cannot be reconstructed. Missing legacy history may understate occupancy; zero means no documented occupancy.";
 async function loadReport(req) {
   const now = new Date();
   const range = monthRange(req.query.month, now);
@@ -16,14 +16,21 @@ async function loadReport(req) {
   const permitted = yardFilter().yard;
   const yards = await Yard.find({ status: "active", removedAt: null, ...(permitted !== undefined ? { _id: permitted } : {}) }).select("name code").sort({ name: 1 }).lean();
   const scope = { yard: { $in: yards.map(y => y._id) } };
+  // Aggregate-only historical view: a transferred container may have occupied
+  // this authorized yard before moving elsewhere. Project only calculation fields;
+  // never return other-yard record details. Current scope is still enforced for
+  // the directory, capacity, and release reports.
+  const historicalScope = { $or: [scope, {"storageLocationHistory.fromYard":scope.yard}, {"storageLocationHistory.toYard":scope.yard}] };
+  const bookingFields = {yard:1,containerSize:1,status:1,gateInApprovedAt:1,storedAt:1,inDate:1,recordSource:1,migrationDate:1,historicalGateInDateType:1,legacyRegisteredAt:1,createdAt:1,releasedAt:1,storageLocationHistory:1};
+  const legacyFields = {yard:1,containerSize:1,status:1,storageStartDate:1,createdAt:1,storageLocationHistory:1};
   const [areas, bookings, inventory, releases] = await Promise.all([
     YardArea.find({ ...scope, status: "active" }).select("_id").lean(),
-    Booking.find({ ...scope, status: { $in: bookingStatuses }, $or: [{ releasedAt: null }, { releasedAt: { $gt: range.start } }] }).select("containerSize status gateInApprovedAt storedAt inDate recordSource migrationDate historicalGateInDateType legacyRegisteredAt createdAt releasedAt").lean(),
-    Inventory.find(scope).select("containerSize status storageStartDate createdAt").lean(),
+    Booking.collection.find({$and:[historicalScope,{status:{$in:bookingStatuses},$or:[{releasedAt:null},{releasedAt:{$gt:range.start}}]}]},{projection:bookingFields}).toArray(),
+    Inventory.collection.find(historicalScope,{projection:legacyFields}).toArray(),
     ReleaseReport.find({ ...scope, releasedAt: { $gt: range.start } }).select("booking containerSize gateInAt releasedAt").lean(),
   ]);
   const blocks = await YardBlock.find({ area: { $in: areas.map(a => a._id) }, status: { $in: ["active", "full"] } }).select("teuSlots containerSize status").lean();
-  return { success: true, month: range.month, generatedAt: now, partialDay: range.partialDay, yards: yards.map(y => ({ id: String(y._id), name: y.name, code: y.code })), basis, ...calculateVolumeUtilization({ range, blocks, bookings, inventory, releases }) };
+  return { success: true, month: range.month, generatedAt: now, partialDay: range.partialDay, yards: yards.map(y => ({ id: String(y._id), name: y.name, code: y.code })), basis, ...calculateVolumeUtilization({ range, blocks, bookings, inventory, releases, yardIds: yards.map(y=>y._id) }) };
 }
 exports.getVolumeUtilization = async (req, res) => {
   res.setHeader("Cache-Control", "private, no-store");

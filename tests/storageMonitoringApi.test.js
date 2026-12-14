@@ -184,11 +184,12 @@ test("storage-list endpoint explicitly disables visualization and unpaginated fl
     assert.equal(calls.tables[0].unpaginated, "false");
 });
 
-test("admin route protects all new endpoints with inventory.view permission", () => {
+test("admin route protects reads with either inventory or storage monitoring view permission, writes require storage edit", () => {
     const routes = fs.readFileSync(path.join(__dirname, "../routes/adminRoutes.js"), "utf8");
     const lines = [...routes.matchAll(/router\.get\(\s*"\/storage-monitoring\/[^"\n]+"[\s\S]*?\n\);/g)].map(match => match[0]);
     assert.equal(lines.length, 4);
-    assert.ok(lines.every((line) => line.includes('requirePermission)("inventory", "view")')));
+    assert.match(routes, /router.post\("\/storage-monitoring\/bulk",.*requirePermission\)\("storageMonitoring", "edit"\)/);
+    assert.ok(lines.every((line) => line.includes('requireAnyPermission)([["inventory", "view"], ["storageMonitoring", "view"]])')));
 });
 
 test("storage list rejects invalid area/block filters before MongoDB casts", async () => {

@@ -28,6 +28,7 @@ const operationalExportController = require("../controllers/operationalExportCon
 const emailUsageController = require("../controllers/emailUsageController.js");
 const emailMonitoringController = require("../controllers/emailMonitoringController.js");
 const router = express_1.default.Router();
+const storageLocationOnly = (_req,res) => res.status(409).json({success:false,message:"Use Storage Monitoring to assign, remove or change container locations."});
 router.use(authMiddleware_js_1.protect, authMiddleware_js_1.adminOnly, require("../services/yardAccess.js").yardAccess);
 const realtimeController = require("../controllers/realtimeController.js");
 router.get("/realtime/revision", (0, asyncHandler_js_1.default)(realtimeController.getRealtimeRevision));
@@ -325,7 +326,7 @@ router.patch(
 router.patch(
   "/bookings/:id/store",
   (0, authMiddleware_js_1.requirePermission)("inventory", "edit"),
-  (0, asyncHandler_js_1.default)(bookingController_js_1.markBookingStored),
+  (0, asyncHandler_js_1.default)(storageLocationOnly),
 );
 router.get(
   "/bookings/:id/congestion-surcharge",
@@ -358,7 +359,7 @@ router.delete(
 router.patch(
   "/bookings/:id/relocate",
   (0, authMiddleware_js_1.requirePermission)("inventory", "edit"),
-  (0, asyncHandler_js_1.default)(bookingController_js_1.relocateBooking),
+  (0, asyncHandler_js_1.default)(storageLocationOnly),
 );
 router.post(
   "/bookings/:id/payment/cash",
@@ -626,31 +627,32 @@ router.delete(
 );
 // Dedicated Storage Monitoring reads. Keep these ahead of generic Inventory routes.
 router.get("/storage-monitoring/available", (0, authMiddleware_js_1.requirePermission)("storageMonitoring", "edit"), (0, asyncHandler_js_1.default)(storageMonitoringController.listAvailableContainers));
+router.get("/storage-monitoring/locations", (0, authMiddleware_js_1.requirePermission)("storageMonitoring", "edit"), (0, asyncHandler_js_1.default)(storageMonitoringController.listStorageLocations));
 router.post("/storage-monitoring/bulk", (0, authMiddleware_js_1.requirePermission)("storageMonitoring", "edit"), (0, asyncHandler_js_1.default)(storageMonitoringController.bulkMembership));
 router.get(
   "/storage-monitoring/containers",
-  (0, authMiddleware_js_1.requirePermission)("inventory", "view"),
+  (0, authMiddleware_js_1.requireAnyPermission)([["inventory", "view"], ["storageMonitoring", "view"]]),
   (0, asyncHandler_js_1.default)(
     storageMonitoringController.listStorageContainers,
   ),
 );
 router.get(
   "/storage-monitoring/areas",
-  (0, authMiddleware_js_1.requirePermission)("inventory", "view"),
+  (0, authMiddleware_js_1.requireAnyPermission)([["inventory", "view"], ["storageMonitoring", "view"]]),
   (0, asyncHandler_js_1.default)(
     storageMonitoringController.listStorageYardAreas,
   ),
 );
 router.get(
   "/storage-monitoring/areas/:areaId/blocks",
-  (0, authMiddleware_js_1.requirePermission)("inventory", "view"),
+  (0, authMiddleware_js_1.requireAnyPermission)([["inventory", "view"], ["storageMonitoring", "view"]]),
   (0, asyncHandler_js_1.default)(
     storageMonitoringController.getStorageYardBlocks,
   ),
 );
 router.get(
   "/storage-monitoring/areas/:areaId/slot-map",
-  (0, authMiddleware_js_1.requirePermission)("inventory", "view"),
+  (0, authMiddleware_js_1.requireAnyPermission)([["inventory", "view"], ["storageMonitoring", "view"]]),
   (0, asyncHandler_js_1.default)(
     storageMonitoringController.getStorageYardSlotMap,
   ),
@@ -696,7 +698,7 @@ router.patch(
   "/inventory/containers/:id/assign",
   (0, authMiddleware_js_1.requirePermission)("inventory", "edit"),
   (0, asyncHandler_js_1.default)(
-    inventoryController_js_1.assignInventoryContainer,
+    storageLocationOnly,
   ),
 );
 router.post(
