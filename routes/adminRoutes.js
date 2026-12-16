@@ -51,6 +51,7 @@ router.get(
   (0, authMiddleware_js_1.requirePermission)("reports", "view"),
   (0, asyncHandler_js_1.default)(auditController_js_1.listAuditLogs),
 );
+router.get("/payments/history/export", (0, authMiddleware_js_1.requirePermission)("billing", "view"), (0, asyncHandler_js_1.default)(transactionController_js_1.exportPaymentHistory));
 router.get(
   "/payments/history",
   (0, authMiddleware_js_1.requirePermission)("billing", "view"),
@@ -626,7 +627,7 @@ router.delete(
   (0, asyncHandler_js_1.default)(yardController_js_1.deleteYardBlock),
 );
 // Dedicated Storage Monitoring reads. Keep these ahead of generic Inventory routes.
-router.get("/storage-monitoring/available", (0, authMiddleware_js_1.requirePermission)("storageMonitoring", "edit"), (0, asyncHandler_js_1.default)(storageMonitoringController.listAvailableContainers));
+router.get("/storage-monitoring/available", (0, authMiddleware_js_1.requirePermission)("storageMonitoring", "view"), (0, asyncHandler_js_1.default)(storageMonitoringController.listAvailableContainers));
 router.get("/storage-monitoring/locations", (0, authMiddleware_js_1.requirePermission)("storageMonitoring", "edit"), (0, asyncHandler_js_1.default)(storageMonitoringController.listStorageLocations));
 router.post("/storage-monitoring/bulk", (0, authMiddleware_js_1.requirePermission)("storageMonitoring", "edit"), (0, asyncHandler_js_1.default)(storageMonitoringController.bulkMembership));
 router.get(

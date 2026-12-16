@@ -1,6 +1,9 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.listPaymentHistory = void 0;
+const {paymentHistoryRange,emptySummary}=require("../utils/paymentHistoryRange.js");
+const {yardFilter}=require("../services/yardAccess.js");
+const {csvLine}=require("../utils/reportCsv.js");
 const Booking_js_1 = require("../models/Booking.js");
 
 const normalizeRateType = (value) => String(value || "").trim().toLowerCase() === "international" ? "international" : "local";
@@ -25,7 +28,7 @@ const buildTransaction = (booking, payment = null, index = 0) => ({
     isVatApplicable: payment?.isVatApplicable ?? booking.isVatApplicable ?? true,
     vatRate: Number(payment?.vatRate ?? booking.vatRate) || 0,
     vatAmount: Number(payment?.vatAmount ?? booking.vatAmount) || 0,
-    total: Number(payment?.amount ?? booking.billingTotal ?? booking.paymentAmount) || 0,
+    total: Number(payment?.amount ?? (Number(booking.approvedPaymentAmount)>0?booking.approvedPaymentAmount:Number(booking.paymentAmount)>0?booking.paymentAmount:booking.billingTotal)) || 0,
     grossBillingTotal: Number(payment?.grossTotal ?? booking.billingTotal) || 0,
     approvedPaymentAmount: Number(booking.approvedPaymentAmount) || 0,
     paymentCreditAmount: Number(booking.paymentCreditAmount) || 0,
@@ -61,14 +64,16 @@ const buildBaseMatch = (query) => {
     return match;
 };
 
-const listPaymentHistory = async (req, res) => {
-    const page = Math.max(Number(req.query.page) || 1, 1);
-    const limit = Math.min(Math.max(Number(req.query.limit || req.query.pageSize) || 10, 1), 100);
+const loadPaymentHistory = async (req, res, exporting=false) => {
+    const page = Math.max(Math.floor(Number(req.query.page) || 1), 1);
+    const limit = Math.min(Math.max(Math.floor(Number(req.query.limit || req.query.pageSize) || 10), 1), 100);
     const skip = (page - 1) * limit;
     const match = buildBaseMatch(req.query);
     const paymentType = String(req.query.paymentType || "").trim().toLowerCase();
     const search = String(req.query.search || "").trim();
     const postMatch = {};
+    const dateRange=paymentHistoryRange(req.query);
+    if(dateRange)postMatch.effectivePaymentDate=dateRange;
 
     if (paymentType && paymentType !== "all") postMatch.effectivePaymentType = paymentType;
     if (search) {
@@ -86,9 +91,15 @@ const listPaymentHistory = async (req, res) => {
         ];
     }
 
-    try {
-        const pipeline = [
-            { $match: match },
+    let scope=yardFilter();
+    // Super-admin All Yards is the active directory; detached records remain
+    // accessible using the existing explicit unassigned scope.
+    if(req.user && !Object.hasOwn(scope,"yard")){
+      const yards=await require("../models/Yard.js").default.find({status:"active",removedAt:null}).select("_id").lean();
+      scope={yard:{$in:yards.map(y=>y._id)}};
+    }
+    const pipeline = [
+            { $match: { $and:[match,scope] } },
             { $unwind: { path: "$paymentTransactions", preserveNullAndEmptyArrays: true } },
             { $set: { transactionEntry: { $ifNull: ["$paymentTransactions", null] } } },
             { $lookup: { from: "users", localField: "client", foreignField: "_id", as: "clientDoc" } },
@@ -106,68 +117,47 @@ const listPaymentHistory = async (req, res) => {
                 },
             } },
             ...(Object.keys(postMatch).length ? [{ $match: postMatch }] : []),
-            { $sort: { effectivePaymentDate: -1, _id: -1 } },
-            { $facet: {
-                data: [{ $skip: skip }, { $limit: limit }],
-                meta: [{ $count: "total" }],
-            } },
+            { $sort: { effectivePaymentDate: -1, _id: -1, "transactionEntry._id": -1 } },
+            { $set: {
+              effectiveAmount: {$convert:{input:{$ifNull:["$transactionEntry.amount",{$cond:[{$gt:[{$ifNull:["$approvedPaymentAmount",0]},0]},"$approvedPaymentAmount",{$cond:[{$gt:[{$ifNull:["$paymentAmount",0]},0]},"$paymentAmount","$billingTotal"]}]}]},to:"double",onError:0,onNull:0}},
+              effectiveStage: {$ifNull:["$transactionEntry.paymentStage",{$cond:[{$eq:["$loloPaymentStage","gate_in"]},"gate_in","gate_out"]}]}
+            }},
+
         ];
 
-        const [result = { data: [], meta: [] }] = await Booking_js_1.default.aggregate(pipeline).allowDiskUse(true);
-        const total = Number(result.meta?.[0]?.total) || 0;
-        const transactions = (result.data || []).map((booking) => buildTransaction(booking, booking.transactionEntry || null, 0));
-        const totalPages = Math.max(Math.ceil(total / limit), 1);
-        return res.json({
-            success: true,
-            transactions,
-            pagination: { page, currentPage: page, limit, perPage: limit, total, totalPages },
-        });
-    } catch (aggregateError) {
-        // Compatibility fallback for older/legacy payment documents. It remains
-        // database-paginated so a malformed historical row cannot turn this API into a 500.
-        console.error("Payment history aggregation failed; using paginated fallback:", aggregateError);
-        const fallbackQuery = { ...match };
-        if (search) {
-            const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            const pattern = new RegExp(escaped, "i");
-            fallbackQuery.$and = [{ $or: [
-                { bookingReference: pattern },
-                { containerNumber: pattern },
-                { paymentReferenceNumber: pattern },
-                { receiptNumber: pattern },
-            ] }];
+    res.setHeader("Cache-Control","private, no-store");
+    if(exporting){
+      // Use the identical scoped, transaction-level query; stream rather than
+      // returning just the current page or silently truncating a large export.
+      const cursor=Booking_js_1.default.aggregate(pipeline).allowDiskUse(true).cursor({batchSize:200});
+      const totals=emptySummary();
+      try{
+        res.setHeader("Content-Type","text/csv; charset=utf-8");
+        res.setHeader("Content-Disposition",'attachment; filename="payment-history.csv"');
+        res.setHeader("X-Content-Type-Options","nosniff");
+        const write=async line=>{if(res.destroyed)throw new Error("Export disconnected");if(!res.write(line))await new Promise((resolve,reject)=>{const done=()=>{res.off("close",closed);resolve();};const closed=()=>{res.off("drain",done);reject(new Error("Export disconnected"));};res.once("drain",done);res.once("close",closed);});};
+        await write("\uFEFF"+csvLine(["Booking","Container","Client","Payment date (UTC)","Stage","Payment type","Reference","Receipt","Amount (PHP)"]));
+        for await(const row of cursor){
+          const item=buildTransaction(row,row.transactionEntry||null);
+          const amount=row.effectiveAmount;
+          totals.totalRevenue+=amount;
+          totals[row.effectiveStage==="gate_in"?"gateInRevenue":"gateOutRevenue"]+=amount;
+          await write(csvLine([item.bookingReference,item.containerNumber,item.clientName,item.paymentDate?new Date(item.paymentDate).toISOString():"",item.paymentStage,item.paymentType,item.paymentReferenceNumber,item.receiptNumber,amount]));
         }
-        if (paymentType && paymentType !== "all") {
-            fallbackQuery.$and = [
-                ...(fallbackQuery.$and || []),
-                { $or: [
-                    { "paymentTypeSnapshot.type": paymentType },
-                    { "paymentTransactions.paymentTypeSnapshot.type": paymentType },
-                ] },
-            ];
-        }
-
-        const [bookings, total] = await Promise.all([
-            Booking_js_1.default.find(fallbackQuery)
-                .populate("client", "name companyName email")
-                .sort({ paymentReviewedAt: -1, paymentDate: -1, updatedAt: -1, _id: -1 })
-                .skip(skip)
-                .limit(limit)
-                .lean(),
-            Booking_js_1.default.countDocuments(fallbackQuery),
-        ]);
-        const transactions = bookings.map((booking) => {
-            const archived = Array.isArray(booking.paymentTransactions) ? booking.paymentTransactions : [];
-            const payment = archived.length ? archived[archived.length - 1] : null;
-            return buildTransaction(booking, payment, 0);
-        });
-        const totalPages = Math.max(Math.ceil(total / limit), 1);
-        return res.json({
-            success: true,
-            transactions,
-            pagination: { page, currentPage: page, limit, perPage: limit, total, totalPages },
-            fallback: true,
-        });
+        await write(csvLine([])+csvLine(["Total Revenue",totals.totalRevenue.toFixed(2)])+csvLine(["Gate-In Revenue",totals.gateInRevenue.toFixed(2)])+csvLine(["Gate-Out Revenue",totals.gateOutRevenue.toFixed(2)]));
+        return res.end();
+      }finally{await cursor.close();}
     }
+    pipeline.push({$facet:{
+      data:[{$skip:skip},{$limit:limit}],
+      meta:[{$count:"total"}],
+      summary:[{$group:{_id:null,totalRevenue:{$sum:"$effectiveAmount"},gateInRevenue:{$sum:{$cond:[{$eq:["$effectiveStage","gate_in"]},"$effectiveAmount",0]}},gateOutRevenue:{$sum:{$cond:[{$ne:["$effectiveStage","gate_in"]},"$effectiveAmount",0]}}}}]
+    }});
+    const [result={data:[],meta:[],summary:[]}]=await Booking_js_1.default.aggregate(pipeline).allowDiskUse(true);
+    const total=Number(result.meta?.[0]?.total)||0;
+    const summary=emptySummary();
+    for(const key of Object.keys(summary))summary[key]=Math.round(Number(result.summary?.[0]?.[key]||0)*100)/100;
+    return res.json({success:true,transactions:(result.data||[]).map(row=>buildTransaction(row,row.transactionEntry||null)),summary,pagination:{page,currentPage:page,limit,perPage:limit,total,totalPages:Math.max(Math.ceil(total/limit),1)}});
 };
-exports.listPaymentHistory = listPaymentHistory;
+exports.listPaymentHistory=(req,res)=>loadPaymentHistory(req,res);
+exports.exportPaymentHistory=(req,res)=>loadPaymentHistory(req,res,true);

@@ -12,7 +12,8 @@ function slotKeys({ bay, row, tier, containerSize }, block) {
 }
 // Allocate distinct slots atomically for the complete batch. Existing reservations
 // (including legacy pre-advice) occupy space even when hidden from monitoring.
-function allocate(block, occupants, incoming) {
+function allocate(block, occupants, incoming, coordinates = null) {
+  if (coordinates && incoming.length !== 1) throw invalid("Manual location requires exactly one container.");
   const size = Number(block.containerSize);
   if (![20,40].includes(size) || ![block.bayCount, block.rowCount, block.tierCount, block.teuSlots].every(v => Number.isFinite(Number(v)) && Number(v) > 0)) throw invalid("The selected block has invalid capacity configuration.",409);
   const occupied = new Set(occupants.flatMap(r => slotKeys(r,block)));
@@ -25,6 +26,13 @@ function allocate(block, occupants, incoming) {
     if (![20,40].includes(s)) throw invalid("A selected container has an invalid size.",409);
     if (used + units(s,size) > Number(block.teuSlots)) throw invalid("The selected block cannot fit the entire batch. No containers were changed.",409);
     let slot;
+    if (coordinates) {
+      const {bay,row,tier} = coordinates;
+      if (![bay,row,tier].every(v=>Number.isSafeInteger(v)&&v>=1) || bay+width(s,size)-1>block.bayCount || row>block.rowCount || tier>block.tierCount) throw invalid("Bay, row or tier is outside the selected block.");
+      const proposed={bay,row,tier,containerSize:s};
+      if (!slotKeys(proposed,block).every(k=>!occupied.has(k))) throw invalid("The chosen slot is already occupied.",409);
+      slot=proposed;
+    }
     for (let tier=1; tier<=block.tierCount && !slot; tier++) for (let row=1; row<=block.rowCount && !slot; row++) for (let bay=1; bay+width(s,size)-1<=block.bayCount; bay++) {
       const proposed={bay,row,tier,containerSize:s};
       if (slotKeys(proposed,block).every(k=>!occupied.has(k))) { slot=proposed; break; }

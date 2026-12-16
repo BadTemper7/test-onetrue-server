@@ -74,6 +74,7 @@ const safeArea = (area, blockStats = null) => {
         capacityUnit: getCapacityUnit(doc.containerSize),
         boxCount: (Number(doc.lineCount) || 1) * (Number(doc.rowCount) || 1) * (Number(doc.tierCount) || 1),
         capacityTeu,
+        utilizationCapacityTeu: doc.utilizationCapacityTeu ?? null,
         description: doc.description || "",
         isCongestionArea: Boolean(doc.isCongestionArea),
         status: doc.status,
@@ -290,6 +291,7 @@ const listApprovalYardBlocks = async (req, res) => {
     });
 };
 exports.listApprovalYardBlocks = listApprovalYardBlocks;
+const capacityLimit = raw => { if(raw==null||raw==="")return null; if(typeof raw!=="number"||!Number.isSafeInteger(raw)||raw<1)throw invalid("Area TEU capacity limit must be a positive whole number.");return raw; };
 const createYardArea = async (req, res) => {
     const { name, lineCount, rowCount, tierCount, containerSize, capacityTeu, description, isCongestionArea, status, color, code } = req.body;
     if (!name) {
@@ -324,6 +326,7 @@ const createYardArea = async (req, res) => {
         tierCount: tierValue,
         containerSize: size,
         capacityTeu: dimensions.capacity,
+        utilizationCapacityTeu: capacityLimit(req.body.utilizationCapacityTeu),
         description,
         isCongestionArea: toBoolean(isCongestionArea, false),
         status: status || "active",
@@ -370,6 +373,7 @@ const updateYardArea = async (req, res) => {
     area.rowCount = dimensions.rowCount;
     area.tierCount = dimensions.tierCount;
     area.capacityTeu = dimensions.capacity;
+    if(req.body.utilizationCapacityTeu!==undefined)area.utilizationCapacityTeu=capacityLimit(req.body.utilizationCapacityTeu);
     area.description = description ?? area.description;
     area.isCongestionArea = toBoolean(isCongestionArea, area.isCongestionArea);
     area.status = status ?? area.status;

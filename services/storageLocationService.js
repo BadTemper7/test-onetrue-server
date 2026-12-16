@@ -10,8 +10,8 @@ const allowedIds = async user => (await activeAssignments(user)).map(O);
 const locations = async (req,res) => {
   const ids = await allowedIds(req.user);
   const areas = await Model("YardArea").collection.find({yard:{$in:ids}},{projection:{name:1,code:1,yard:1,status:1,isCongestionArea:1}}).toArray();
-  const blocks = await Model("YardBlock").collection.find({area:{$in:areas.map(a=>a._id)}},{projection:{name:1,code:1,area:1,status:1,containerSize:1}}).toArray();
-  return res.json({success:true,areas:areas.map(a=>({id:id(a),yardId:id(a.yard),name:a.name,code:a.code,status:a.status,isCongestionArea:Boolean(a.isCongestionArea)})),blocks:blocks.map(b=>({id:id(b),areaId:id(b.area),name:b.name,code:b.code,status:b.status,containerSize:b.containerSize}))});
+  const blocks = await Model("YardBlock").collection.find({area:{$in:areas.map(a=>a._id)}},{projection:{name:1,code:1,area:1,status:1,containerSize:1,bayCount:1,rowCount:1,tierCount:1}}).toArray();
+  return res.json({success:true,areas:areas.map(a=>({id:id(a),yardId:id(a.yard),name:a.name,code:a.code,status:a.status,isCongestionArea:Boolean(a.isCongestionArea)})),blocks:blocks.map(b=>({id:id(b),areaId:id(b.area),name:b.name,code:b.code,status:b.status,containerSize:b.containerSize,bayCount:b.bayCount,rowCount:b.rowCount,tierCount:b.tierCount}))});
 };
 async function blockOccupants(block,session,excluded = new Set()) {
   // Use exact block IDs; no cross-yard scope bypass except for blocks already
@@ -29,8 +29,10 @@ const readBlock = async (raw,allowed,session) => {
   return {block,area,yard:area.yard};
 };
 async function bulk(req,res) {
-  const {action,containers,confirm,sourceBlockId,destinationBlockId}=req.body||{};
+  const {action,containers,confirm,sourceBlockId,sourceAreaId,sourceYardId,destinationBlockId,coordinates}=req.body||{};
   if(!["add","remove","move"].includes(action)||confirm!==true||!Array.isArray(containers)||!containers.length||containers.length>500) throw invalid("Confirm a bulk action with 1–500 selected containers.");
+  if (coordinates != null && (action !== "add" || containers.length !== 1 || typeof coordinates !== "object" || Array.isArray(coordinates))) throw invalid("Manual coordinates require one container being added.");
+  const sourceYard = parseYardId(sourceYardId), sourceArea = parseYardId(sourceAreaId);
   const seen=new Set(), selection=[];
   for(const entry of containers){
     const source=entry?.source==="pre_advice"?"legacy":entry?.source;
@@ -44,7 +46,8 @@ async function bulk(req,res) {
   try {
     await session.withTransaction(async()=>{
       affected=[];
-      const source=action==="add"?null:await readBlock(sourceBlockId,allowed,session);
+      const source=action==="add"||!sourceBlockId?null:await readBlock(sourceBlockId,allowed,session);
+      if(action!=="add"&&!source&&!sourceYard) throw invalid("Select a source yard.");
       const destination=action==="remove"?null:await readBlock(destinationBlockId,allowed,session);
       if(destination&&(destination.block.status!=="active"||destination.area.status!=="active"))throw invalid("Choose an active destination block.",409);
       // Source queries enforce both the request's global yard and active assignments.
@@ -55,7 +58,11 @@ async function bulk(req,res) {
         const rows=await model.collection.find({$and:[{_id:{$in:ids},yard:{$in:allowed}},sourceScope]},{session}).toArray();
         if(rows.length!==ids.length)throw invalid("A selected container is not accessible in the current yard.",403);
         for(const row of rows){
-          assertActionRecord(row,group,action,source?.block._id,destination&&{yard:destination.yard,block:destination.block._id});
+          if(sourceYard && id(row.yard)!==sourceYard) throw invalid("Container is outside the selected source yard.",403);
+          if(sourceArea && id(row[rules[group].area])!==sourceArea) throw invalid("Container is outside the selected source area.",409);
+          const actualSource = action==="add"?null:await readBlock(id(row[rules[group].block]),allowed,session);
+          if(actualSource && (id(actualSource.yard)!==id(row.yard) || (sourceArea && id(actualSource.area)!==sourceArea))) throw invalid("Source location changed.",409);
+          assertActionRecord(row,group,action,source?.block._id||actualSource?.block._id,destination&&{yard:destination.yard,block:destination.block._id});
           records.push({...row,source:group});
         }
       }
@@ -73,15 +80,27 @@ async function bulk(req,res) {
       let plan=[];
       if(destination){
         const occupants=await blockOccupants(destination.block,session,exclude);
-        plan=allocate(destination.block,occupants,records).plan;
+        plan=allocate(destination.block,occupants,records,coordinates).plan;
+        const areaUsedTeu=async area=>{
+          const {STORED_BOOKING_STATUSES,STORED_LEGACY_STATUSES}=require("../utils/storageOccupancy.js");
+          const bookings=await Model("Booking").collection.find({assignedArea:area._id,status:{$in:STORED_BOOKING_STATUSES},storageMonitoringAssigned:{$ne:false}},{session,projection:{containerSize:1}}).toArray();
+          const legacy=await Model("InventoryContainer").collection.find({area:area._id,status:{$in:STORED_LEGACY_STATUSES},storageMonitoringAssigned:{$ne:false}},{session,projection:{containerSize:1}}).toArray();
+          return [...bookings.filter(r=>!exclude.has("booking:"+id(r))),...legacy.filter(r=>!exclude.has("legacy:"+id(r)))].reduce((sum,r)=>sum+Number(r.containerSize)/20,0);
+        };
+        if (destination.area.utilizationCapacityTeu != null) {
+          const used=await areaUsedTeu(destination.area)+records.reduce((sum,r)=>sum+Number(r.containerSize)/20,0);
+          if(!Number.isFinite(used)||used>destination.area.utilizationCapacityTeu) throw invalid("The selected area would exceed its configured TEU capacity limit.",409);
+        }
         // Congestion charging belongs to the physical assignment. Do not silently
         // create a charge in a regular area or remove a previously incurred charge.
         if(destination.area.isCongestionArea){
-          const regularAreas=await Model("YardArea").collection.find({yard:destination.yard,status:"active",isCongestionArea:{$ne:true}},{session,projection:{_id:1}}).toArray();
+          const regularAreas=await Model("YardArea").collection.find({yard:destination.yard,status:"active",isCongestionArea:{$ne:true}},{session,projection:{_id:1,utilizationCapacityTeu:1}}).toArray();
           const regularBlocks=await Model("YardBlock").collection.find({area:{$in:regularAreas.map(a=>a._id)},status:"active"},{session}).toArray();
+          const freeTeu=new Map();
+          for(const area of regularAreas)if(area.utilizationCapacityTeu!=null)freeTeu.set(id(area),area.utilizationCapacityTeu-await areaUsedTeu(area));
           for(const b of regularBlocks){
             const occ=await blockOccupants(b,session,exclude);
-            for(const r of records){let fits=false;try{allocate(b,occ,[r]);fits=true;}catch(e){if(e.statusCode!==409)throw e;}if(fits)throw invalid("Regular yard capacity is available. Select a regular block before using congestion storage.",409);}
+            for(const r of records){if(freeTeu.has(id(b.area))&&freeTeu.get(id(b.area))<Number(r.containerSize)/20)continue;let fits=false;try{allocate(b,occ,[r]);fits=true;}catch(e){if(e.statusCode!==409)throw e;}if(fits)throw invalid("Regular yard capacity is available. Select a regular block before using congestion storage.",409);}
           }
         }
       }
@@ -98,7 +117,7 @@ async function bulk(req,res) {
           if(!rate)throw invalid("Configure an active congestion surcharge rate before assigning to this block.",409);
           set.additionalBillingCharges=[...(record.additionalBillingCharges||[]),{_id:new mongoose.Types.ObjectId(),rate:rate._id,chargeCode:rate.chargeCode,source:"congestion_surcharge",description:rate.description||"Congestion Surcharge",quantity:1,rateAmount:rate.rateAmount,amount:rate.rateAmount,notes:"Applied during Storage Monitoring assignment.",addedBy:req.user._id,addedAt:now}];
         }
-        const event={action,changedAt:now,changedBy:req.user._id,fromYard:record.yard,toYard:set.yard||record.yard,fromBlock:record[r.block]||null,toBlock:set[r.block],fromSlot:record[r.slot]||"",toSlot:set[r.slot]};
+        const event={action,changedAt:now,changedBy:req.user._id,fromStoredAt:action==="add"?null:(booking?record.storedAt:record.assignedAt)||null,fromYard:record.yard,toYard:set.yard||record.yard,fromBlock:record[r.block]||null,toBlock:set[r.block],fromSlot:record[r.slot]||"",toSlot:set[r.slot]};
         const push={storageLocationHistory:event};
         if(booking)push.statusHistory={_id:new mongoose.Types.ObjectId(),status:set.status,billingStatus:record.billingStatus,remarks:p?`Storage ${action}: ${p.slotNumber} (${id(destination.yard)}).`:`Storage location unassigned; container remains in yard custody.`,changedBy:req.user._id,changedAt:now};
         // Native write is deliberate: yard is normally immutable. Authorization,

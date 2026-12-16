@@ -187,6 +187,11 @@ const listStoredContainers = async (req, res) => {
         return res.json({ success: true, storageApiVersion: 6, ...visual });
     }
     const filters = await buildFilters(params);
+    if(params.membership==="available" && params.locationAction==="add"){
+        const ids=await require("../services/yardAccess.js").activeAssignments(req.user);
+        filters.booking.$and.push({yard:{$in:ids}});
+        filters.legacy.$and.push({yard:{$in:ids}});
+    }
     const [bookingTotal, legacyTotal] = await Promise.all([
         source === "legacy" ? 0 : Booking.countDocuments(filters.booking),
         source === "booking" ? 0 : InventoryContainer.countDocuments(filters.legacy),

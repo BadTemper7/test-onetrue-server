@@ -38,6 +38,7 @@ const yardAreaSchema = new mongoose_1.default.Schema({
         enum: [20, 40],
         default: 20,
     },
+    utilizationCapacityTeu: { type: Number, default: null, min: 1, validate: v => v == null || Number.isSafeInteger(v) },
     capacityTeu: {
         type: Number,
         default: 1,

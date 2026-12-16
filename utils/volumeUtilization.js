@@ -1,6 +1,6 @@
 "use strict";
-const { actualBookingEntry } = require("./dashboardOccupancy.js");
-const { STORED_LEGACY_STATUSES } = require("./storageOccupancy.js");
+
+const { STORED_BOOKING_STATUSES, STORED_LEGACY_STATUSES } = require("./storageOccupancy.js");
 const DAY = 86400000;
 const OFFSET = 8 * 3600000;
 const id = v => String(v?._id || v || "");
@@ -40,12 +40,46 @@ function yardIntervals(record, entry, exit, yardIds) {
   return intervals;
 }
 
-// End-of-day physical TEUs, not reserved slots or storage-monitor membership.
-// Historical capacity and yard movement snapshots are not stored by this system.
-function calculateVolumeUtilization({ range, blocks = [], bookings = [], inventory = [], releases = [], yardIds = null }) {
-  const capacity = round(blocks.filter(b => ["active", "full"].includes(b.status || "active"))
-    .reduce((sum,b) => sum + Math.max(0, Number(b.teuSlots) || 0) * (teu(b.containerSize) || 1), 0));
-  const quality = { capacityBasis: "current_configured_active_blocks", yardBasis: "recorded_cross_yard_transfers_current_assignment_fallback", method: "mean_daily_end_snapshots", recordsUsed: 0, estimatedEntries: 0, missingEntryDates: 0, missingReleaseDates: 0, legacyReleaseHistoryUnavailable: 0, invalidContainerSizes: 0, orphanReleaseRecords: 0, invalidIntervals: 0 };
+// Only documented storage intervals count, never Gate-In custody alone.
+function storageIntervals(record, exit, yardIds, quality, legacy=false) {
+  const permitted=yardIds?new Set(yardIds.map(id)):null;
+  const history=(record.storageLocationHistory||[]).filter(e=>["add","remove","move"].includes(e.action)&&date(e.changedAt)).sort((a,b)=>+date(a.changedAt)-+date(b.changedAt));
+  const stored=(legacy?STORED_LEGACY_STATUSES:STORED_BOOKING_STATUSES).includes(record.status)&&record.storageMonitoringAssigned!==false;
+  const fallback=legacy?date(record.assignedAt):date(record.storedAt);
+  let entry=null,yard=id(record.yard);
+  const intervals=[];
+  const emit=(end)=>{if(entry&&(!permitted||permitted.has(yard))&&(!end||+end>+entry))intervals.push([entry,end]);entry=null;};
+  if(history.length){
+    const first=history[0];
+    if(first.action!=="add"){
+      yard=id(first.fromYard)||yard;
+      const documented=date(first.fromStoredAt)||fallback;
+      if(documented&&+documented<+date(first.changedAt)){entry=documented;quality.estimatedEntries++;}
+      else quality.missingEntryDates++;
+    }
+    for(const e of history){
+      const time=date(e.changedAt);
+      if(exit&&+time>=+exit)break;
+      emit(time);
+      if(e.action!=="remove"){entry=time;yard=id(e.toYard)||yard;}
+    }
+    if(exit)emit(exit);
+    else if(stored)emit(null);
+    else if(entry)quality.missingReleaseDates++;
+  }else if(stored||exit){
+    if(fallback){entry=fallback;quality.estimatedEntries++;emit(exit);}
+    else quality.missingEntryDates++;
+  }else if(legacy&&record.status==="released")quality.legacyReleaseHistoryUnavailable++;
+  return intervals;
+}
+function capacityForAreas(blocks,areas){
+  const blockCapacity=b=>["active","full"].includes(b.status||"active")?Math.floor(Math.max(0,Number(b.teuSlots)||0)*(teu(b.containerSize)||1)):0;
+  if(!areas)return blocks.reduce((sum,b)=>sum+blockCapacity(b),0);
+  return areas.reduce((sum,a)=>sum+(Number.isSafeInteger(a.utilizationCapacityTeu)&&a.utilizationCapacityTeu>0?a.utilizationCapacityTeu:blocks.filter(b=>id(b.area)===id(a)).reduce((n,b)=>n+blockCapacity(b),0)),0);
+}
+function calculateVolumeUtilization({ range, blocks = [], areas = null, bookings = [], inventory = [], releases = [], yardIds = null }) {
+  const capacity=capacityForAreas(blocks,areas);
+  const quality = { capacityBasis: "current_area_limits_or_active_blocks", yardBasis: "documented_storage_movements", method: "mean_daily_end_snapshots", recordsUsed: 0, estimatedEntries: 0, missingEntryDates: 0, missingReleaseDates: 0, legacyReleaseHistoryUnavailable: 0, invalidContainerSizes: 0, orphanReleaseRecords: 0, invalidIntervals: 0 };
   const points = [];
   for (let t = +range.start; t <= +range.end; t += DAY) points.push({ date: localDay(t), asOf: new Date(Math.min(t + DAY - 1, +range.end)), actualTeu: 0 });
   const snapshots = points.map(p => +p.asOf);
@@ -65,41 +99,31 @@ function calculateVolumeUtilization({ range, blocks = [], bookings = [], invento
   };
   const releaseMap = new Map(releases.filter(r => r.booking).map(r => [id(r.booking), r]));
   for (const b of bookings) {
-    const report = releaseMap.get(id(b));
-    releaseMap.delete(id(b));
-    if (!bookingStatuses.includes(b.status) && !report) continue;
-    const exit = date(b.releasedAt) || date(report?.releasedAt);
-    if (exit && +exit <= +range.start) continue;
-    const { date: entry, estimated } = actualBookingEntry(b, report);
-    if (!entry && !report && ["cancelled", "rejected"].includes(b.status)) continue;
-    if (entry && +entry > +range.end) continue;
-    if (!exit && terminal.has(b.status)) { quality.missingReleaseDates++; continue; }
-    for (const [from,to] of yardIntervals(b,entry,exit,yardIds)) add(from,to,b.containerSize || report?.containerSize,estimated);
+    const report=releaseMap.get(id(b)); releaseMap.delete(id(b));
+    const exit=date(b.releasedAt)||date(report?.releasedAt);
+    if(terminal.has(b.status)&&!exit){quality.missingReleaseDates++;continue;}
+    for(const [from,to] of storageIntervals(b,exit,yardIds,quality))add(from,to,b.containerSize||report?.containerSize);
   }
-  for (const r of releaseMap.values()) {
-    const exit = date(r.releasedAt);
-    if (!exit) { quality.missingReleaseDates++; continue; }
-    if (+exit <= +range.start || (date(r.gateInAt) && +date(r.gateInAt) > +range.end)) continue;
-    quality.orphanReleaseRecords++;
-    add(date(r.gateInAt), exit, r.containerSize);
+  // Release-only reports prove custody, not the time a storage slot was occupied.
+  quality.orphanReleaseRecords=releaseMap.size;
+  for(const item of inventory){
+    const exit=date(item.releasedAt);
+    for(const [from,to] of storageIntervals(item,exit,yardIds,quality,true))add(from,to,item.containerSize);
   }
-  for (const item of inventory) {
-    const entry = date(item.storageStartDate) || date(item.createdAt);
-    if (entry && +entry > +range.end) continue;
-    if (item.status === "released") { quality.legacyReleaseHistoryUnavailable++; continue; }
-    if (![...STORED_LEGACY_STATUSES, "awaiting_yard_assignment"].includes(item.status)) continue;
-    // Legacy inventory is created on Gate-In; no historical exit dates exist.
-    for (const [from,to] of yardIntervals(item,entry,null,yardIds)) add(from,to,item.containerSize,true);
-  }
+  // For the current day, canonical live membership is authoritative even for
+  // imported records with missing dates. Never extrapolate it into prior days.
+  const permitted=yardIds?new Set(yardIds.map(id)):null;
+  const liveTeu=(rows,statuses)=>rows.filter(r=>statuses.includes(r.status)&&r.storageMonitoringAssigned!==false&&!r.releasedAt&&(!permitted||permitted.has(id(r.yard)))).reduce((sum,r)=>sum+(teu(r.containerSize)||0),0);
+  const currentActual=liveTeu(bookings,STORED_BOOKING_STATUSES)+liveTeu(inventory,STORED_LEGACY_STATUSES);
   let total = 0, occupied = 0;
   for (const [index, point] of points.entries()) {
     occupied += delta[index];
-    point.actualTeu = occupied; total += occupied;
+    point.actualTeu = range.partialDay&&index===points.length-1?currentActual:occupied; total += point.actualTeu;
     point.targetCapacityTeu = capacity;
-    point.availableCapacityTeu = Math.max(capacity - occupied, 0);
-    point.utilizationRate = capacity > 0 ? round(occupied / capacity * 100) : null;
+    point.availableCapacityTeu = Math.max(capacity - point.actualTeu, 0);
+    point.utilizationRate = capacity > 0 ? round(point.actualTeu / capacity * 100) : null;
   }
   const average = points.length ? total / points.length : 0;
-  return { targetCapacityTeu: capacity, averageStoredTeu: round(average), availableCapacityTeu: round(Math.max(capacity-average,0)), monthlyUtilization: capacity > 0 ? round(average/capacity*100) : null, daysReported: points.length, daily: points, quality };
+  return { targetCapacityTeu: capacity, averageStoredTeu: Math.round(average), availableCapacityTeu: Math.round(Math.max(capacity-average,0)), monthlyUtilization: capacity > 0 ? round(average/capacity*100) : null, daysReported: points.length, daily: points, quality };
 }
-module.exports = { monthRange, calculateVolumeUtilization, bookingStatuses, localDay, yardIntervals };
+module.exports = { monthRange, calculateVolumeUtilization, bookingStatuses, localDay, yardIntervals, storageIntervals, capacityForAreas };

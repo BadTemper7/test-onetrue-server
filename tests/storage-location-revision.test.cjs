@@ -27,3 +27,11 @@ test("billing review, release workflow, duplicate addition and legacy invalid st
  assert.doesNotThrow(()=>assertActionRecord({yard:"A",status:"awaiting_yard_assignment"},"legacy","add",null,{yard:"A"}));
  assert.throws(()=>assertActionRecord({yard:"A",status:"for_billing",block:"ALPHA"},"legacy","remove","ALPHA",null),{statusCode:409});
 });
+test("manual location uses exact coordinates and rejects bounds, overlap and invalid quantities",()=>{
+ const r={_id:"one",containerSize:40};
+ const chosen={bay:4,row:1,tier:1};
+ assert.equal(allocate(block,[],[r],chosen).plan[0].slotNumber,"ALPHA-B4-R1-T1");
+ assert.throws(()=>allocate(block,[{bay:5,row:1,tier:1,containerSize:20}],[r],chosen),{statusCode:409});
+ for(const c of [{bay:6,row:1,tier:1},{bay:1.5,row:1,tier:1},{bay:1,row:0,tier:1},{bay:1,row:1,tier:2},{bay:"1",row:1,tier:1}])assert.throws(()=>allocate(block,[],[r],c),{statusCode:400});
+ assert.throws(()=>allocate(block,[],[r,r],chosen),{statusCode:400});
+});
